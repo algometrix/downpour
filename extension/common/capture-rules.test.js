@@ -564,3 +564,13 @@ test("fullscreen hides the button later; leaving it brings the button back to th
   assert.equal(rules.videoButtonOnFullscreen({ fullscreen: false, showing: false, onMainVideo: false }), "show-main");
   assert.equal(rules.videoButtonOnFullscreen({ fullscreen: false, showing: true, onMainVideo: false }), "nothing");
 });
+
+test("captures volumes of split archives whose archive type is captured", () => {
+  for (const fileName of ["backup.z01", "backup.Z12", "backup.r00", "backup.7z.001", "movie.mkv.002"]) {
+    assert.equal(rules.shouldCapture({ url: `https://example.com/${fileName}` }, {}).capture, true, fileName);
+  }
+  assert.equal(rules.shouldCapture({ url: "https://example.com/backup.001" }, {}).capture, false);
+  assert.equal(rules.shouldCapture({ url: "https://example.com/backup.z01" }, { fileTypes: "rar" }).capture, false);
+  assert.equal(rules.splitArchiveExtension("C:\\dl\\a.tar.001"), "tar");
+  assert.equal(rules.splitArchiveExtension("a.part1.rar"), "");
+});
