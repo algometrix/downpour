@@ -411,6 +411,10 @@ async fn server_without_ranges_streams_whole_file() {
     assert_eq!(std::fs::read(view.target.unwrap()).unwrap(), *body);
 }
 
+/// The body of a small fake video. It is not plain text, which the engine
+/// would take for a message sent instead of the file.
+const SMALL_VIDEO: &str = "\0clip";
+
 /// Answers every request to `path` with a small body and the given
 /// `Content-Disposition`.
 async fn serve_with_content_disposition(path: &str, header: &'static str) -> Url {
@@ -438,7 +442,8 @@ async fn serve_redirect(
                     "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 ),
                 _ => format!(
-                    "HTTP/1.1 200 OK\r\nContent-Disposition: {header}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nclip"
+                    "HTTP/1.1 200 OK\r\nContent-Disposition: {header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{SMALL_VIDEO}",
+                    SMALL_VIDEO.len()
                 ),
             };
             let _ = socket.write_all(reply.as_bytes()).await;
@@ -464,7 +469,11 @@ async fn saved_name(case: &str, url: Url, preset: Option<FileName>) -> String {
     .await;
 
     let path = view.target.unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), b"clip", "{case}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        SMALL_VIDEO.as_bytes(),
+        "{case}"
+    );
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     assert_eq!(view.file_name, name, "the list must show the saved name");
     name
@@ -963,6 +972,77 @@ async fn missing_file_fails_with_status() {
         unreachable!()
     };
     assert!(reason.contains("404"), "{reason}");
+}
+
+/// A server whose link has expired: the first request gets a short text with
+/// a success status, as some servers do. Later requests get `body`.
+async fn serve_expired_message_then(body: Arc<Vec<u8>>, ranges: RangeSupport) -> Url {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/files/backup.part2.rar",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    tokio::spawn(async move {
+        let mut content: &[u8] = b"Expired";
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            let length = content.len();
+            let status = match ranges {
+                RangeSupport::Ranges => format!(
+                    "206 Partial Content\r\nContent-Range: bytes 0-{}/{length}",
+                    length - 1
+                ),
+                RangeSupport::NoRanges => "200 OK".to_owned(),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(content).await;
+            content = &body;
+        }
+    });
+    url
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_sent_instead_of_an_archive_fails_and_a_retry_starts_over() {
+    for (case, ranges) in [
+        ("expired-ranges", RangeSupport::Ranges),
+        ("expired-stream", RangeSupport::NoRanges),
+    ] {
+        let body = sample_body(64 * 1024);
+        let url = serve_expired_message_then(Arc::clone(&body), ranges).await;
+        let dir = temp_dir(case);
+        let manager = manager_in(&dir, 1);
+
+        let id = manager
+            .add(NewDownload::from_user(url, None, None, StartMode::Queue))
+            .unwrap();
+        let failed = wait_for(&manager, Duration::from_secs(10), |v| {
+            matches!(
+                v.status,
+                DownloadStatus::Failed { .. } | DownloadStatus::Completed
+            )
+        })
+        .await;
+        let DownloadStatus::Failed { reason } = failed.status else {
+            panic!("{case}: the message was saved as the archive");
+        };
+        assert!(reason.contains("\"Expired\""), "{case}: {reason}");
+        assert!(!failed.target.unwrap().exists(), "{case}");
+
+        manager.resume(id).unwrap();
+        let view = wait_for(&manager, Duration::from_secs(10), |v| {
+            v.status == DownloadStatus::Completed
+        })
+        .await;
+        let saved = view.target.unwrap();
+        assert_eq!(saved.file_name().unwrap(), "backup.part2.rar", "{case}");
+        assert_eq!(std::fs::read(saved).unwrap(), *body, "{case}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1608,7 +1688,7 @@ async fn a_name_chosen_before_the_server_answered_takes_the_servers_extension() 
     );
     let target = done.target.unwrap();
     assert_eq!(target, expected_folder.join("Quarterly.zip"));
-    assert_eq!(std::fs::read(&target).unwrap(), b"clip");
+    assert_eq!(std::fs::read(&target).unwrap(), SMALL_VIDEO.as_bytes());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

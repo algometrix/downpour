@@ -14,6 +14,7 @@ pub mod paths;
 pub mod queue;
 pub mod record;
 pub mod segment;
+pub mod server_message;
 pub mod settings;
 pub mod speed;
 pub mod status;
