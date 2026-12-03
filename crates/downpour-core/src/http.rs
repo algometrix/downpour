@@ -7,6 +7,7 @@ use url::Url;
 
 use crate::disk::NoSpace;
 use crate::naming::file_name_from_content_disposition;
+use crate::server_message::ServerMessage;
 
 /// Browser context needed to fetch a resource the way the page did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +58,8 @@ pub enum TransferError {
     RemoteFileChanged,
     #[error("server sent fewer bytes than announced")]
     TruncatedBody,
+    #[error(transparent)]
+    MessageInsteadOfFile(#[from] ServerMessage),
     #[error("disk error: {0}")]
     Disk(#[from] std::io::Error),
     #[error(transparent)]
@@ -127,6 +130,7 @@ impl TransferError {
             }
             TransferError::RangeNotHonored
             | TransferError::RemoteFileChanged
+            | TransferError::MessageInsteadOfFile(_)
             | TransferError::Disk(_)
             | TransferError::NoSpace(_) => false,
         }

@@ -27,6 +27,7 @@ use crate::limiter::Throttle;
 use crate::naming::{first_free_path, ChosenStem, FileName};
 use crate::record::{part_path, Destination, DownloadId, DownloadSource, TransferProgress};
 use crate::segment::{SegmentLayoutError, SegmentTable, SlotId, SplitConfirmation};
+use crate::server_message::sent_instead_of_file;
 use crate::speed::SpeedMeter;
 use crate::store::Store;
 use crate::stream::{self, VariantInfo};
@@ -484,9 +485,31 @@ fn recreate_part_file(target: &Path) -> Result<File, TransferError> {
         .open(part_path(target))?)
 }
 
-/// Moves the finished part file to its final name: the one the user chose
-/// while it downloaded, if any, otherwise `target`'s.
-pub(crate) fn finalize(target: &Path, final_name: &FinalName) -> Result<PathBuf, TransferError> {
+/// Checks that the server sent the file and not a message, then moves the
+/// part file to its final name: the one the user chose while it downloaded,
+/// if any, otherwise `target`'s.
+///
+/// When it was a message, the download's progress is reset so that a retry
+/// asks the server again. Callers must not report progress after this.
+fn finish_file(
+    target: &Path,
+    final_name: &FinalName,
+    events: &Events,
+) -> Result<PathBuf, TransferError> {
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    if let Some(message) = sent_instead_of_file(&name, &part_path(target))? {
+        // Every byte counts as received, so a retry would only finish the same
+        // message again. Without progress it asks the server anew.
+        events.send(TransferEvent::Progress {
+            progress: TransferProgress::NotStarted,
+            bytes_per_second: 0,
+            connections: 0,
+        });
+        return Err(message.into());
+    }
     finalize_as(target, final_name.close())
 }
 
@@ -734,7 +757,7 @@ impl SegmentedRun {
         // Every worker has exited, so this drops the last handle to the part
         // file; Windows refuses to rename open files.
         drop(self.shared);
-        match finalize(&self.target, &self.final_name) {
+        match finish_file(&self.target, &self.final_name, events) {
             Ok(path) => TransferOutcome::Completed { path },
             Err(error) => TransferOutcome::from_error(error, directory_of(&self.target)),
         }
@@ -948,7 +971,7 @@ impl StreamRun {
             );
         }
         drop(part);
-        match finalize(&self.target, &job.final_name) {
+        match finish_file(&self.target, &job.final_name, events) {
             Ok(path) => TransferOutcome::Completed { path },
             Err(error) => TransferOutcome::from_error(error, directory_of(&self.target)),
         }
