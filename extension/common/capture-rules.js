@@ -59,6 +59,26 @@ const DownpourRules = (() => {
     return dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
   }
 
+  /**
+   * The extension of the whole archive when the file is one volume of a split
+   * archive: `.z01` belongs to a zip, `.r00` to a rar, and `.001` to the type
+   * named before it (`backup.7z.001` is a 7z). "" for any other file.
+   */
+  function splitArchiveExtension(fileName) {
+    const base = baseName(fileName);
+    const extension = fileExtension(base);
+    if (/^z\d{2,}$/.test(extension)) {
+      return "zip";
+    }
+    if (/^r\d{2,}$/.test(extension)) {
+      return "rar";
+    }
+    if (/^\d{3,}$/.test(extension)) {
+      return fileExtension(base.slice(0, -(extension.length + 1)));
+    }
+    return "";
+  }
+
   /// `example.com` matches the host and its subdomains; `*.example.com` only subdomains.
   function hostMatches(host, pattern) {
     const h = host.toLowerCase();
@@ -96,7 +116,9 @@ const DownpourRules = (() => {
     if (!options.captureLocalVideos && isLocalAddress(url.href) && VIDEO_EXTENSIONS.includes(extension)) {
       return { capture: false, reason: "videos from this computer stay in the browser" };
     }
-    if (!parseList(options.fileTypes).includes(extension)) {
+    const fileTypes = parseList(options.fileTypes);
+    const wholeArchive = splitArchiveExtension(name);
+    if (!fileTypes.includes(extension) && !(wholeArchive && fileTypes.includes(wholeArchive))) {
       return { capture: false, reason: extension ? `.${extension} is not a captured type` : "no file extension" };
     }
     const minBytes = Number(options.minSizeKb) * 1024;
@@ -931,6 +953,7 @@ const DownpourRules = (() => {
     fileNameFromUrl,
     baseName,
     fileExtension,
+    splitArchiveExtension,
     hostMatches,
     shouldCapture,
     cookieHeader,

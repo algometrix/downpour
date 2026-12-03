@@ -172,6 +172,31 @@ pub fn parse_extensions(text: &str) -> Vec<String> {
     extensions
 }
 
+/// The extension of the whole archive when `file_name` is one volume of a
+/// split archive, lowercase: `.z01` belongs to a zip, `.r00` to a rar, and
+/// `.001` to the type named before it (`backup.7z.001` is a 7z). `None` for
+/// any other file, and for a bare `.001` that names no type.
+pub fn split_archive_extension(file_name: &str) -> Option<String> {
+    let (stem, extension) = file_name.rsplit_once('.')?;
+    let extension = extension.to_ascii_lowercase();
+    let numbered = |prefix: &str, min_digits: usize| {
+        extension.strip_prefix(prefix).is_some_and(|number| {
+            number.len() >= min_digits && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    };
+    if numbered("z", 2) {
+        return Some("zip".to_owned());
+    }
+    if numbered("r", 2) {
+        return Some("rar".to_owned());
+    }
+    if numbered("", 3) {
+        let (_, whole) = stem.rsplit_once('.')?;
+        return (!whole.is_empty()).then(|| whole.to_ascii_lowercase());
+    }
+    None
+}
+
 impl From<Vec<Category>> for Categories {
     /// Accepts a saved list, restoring "Other" if an edit removed it.
     fn from(mut list: Vec<Category>) -> Self {
@@ -206,16 +231,23 @@ impl Categories {
             .expect("Other is always present")
     }
 
-    /// The first category listing the file's extension, else Other.
+    /// The first category listing the file's extension, else Other. A volume
+    /// of a split archive with no category of its own goes where the whole
+    /// archive would.
     pub fn classify(&self, file_name: &str) -> CategoryId {
         let Some((_, extension)) = file_name.rsplit_once('.') else {
             return CategoryId::OTHER;
         };
         let extension = extension.to_ascii_lowercase();
+        self.listing(&extension)
+            .or_else(|| split_archive_extension(file_name).and_then(|whole| self.listing(&whole)))
+            .map_or(CategoryId::OTHER, |category| category.id)
+    }
+
+    fn listing(&self, extension: &str) -> Option<&Category> {
         self.list
             .iter()
-            .find(|category| category.extensions.contains(&extension))
-            .map_or(CategoryId::OTHER, |category| category.id)
+            .find(|category| category.extensions.iter().any(|listed| listed == extension))
     }
 
     /// Where a file with this name is saved when sorting by category.
@@ -316,6 +348,46 @@ mod tests {
         assert_eq!(name("setup.exe"), "Programs");
         assert_eq!(name("movie.final.mkv"), "Video");
         assert_eq!(name("README"), "Other");
+    }
+
+    #[test]
+    fn split_archive_volumes_file_with_their_archive() {
+        let categories = Categories::default();
+        let name = |file| categories.get(categories.classify(file)).name.clone();
+        for volume in [
+            "backup.z01",
+            "backup.Z99",
+            "backup.z100",
+            "backup.r00",
+            "backup.7z.001",
+        ] {
+            assert_eq!(name(volume), "Compressed", "{volume}");
+        }
+        assert_eq!(name("movie.mkv.002"), "Video");
+        assert_eq!(name("backup.001"), "Other");
+        assert_eq!(name("backup.z1"), "Other");
+    }
+
+    #[test]
+    fn split_archive_extension_names_the_whole_archive() {
+        assert_eq!(split_archive_extension("a.z01").as_deref(), Some("zip"));
+        assert_eq!(split_archive_extension("a.R12").as_deref(), Some("rar"));
+        assert_eq!(split_archive_extension("a.TAR.001").as_deref(), Some("tar"));
+        assert_eq!(split_archive_extension("a.001"), None);
+        assert_eq!(split_archive_extension("a.zip"), None);
+        assert_eq!(split_archive_extension("a.part1.rar"), None);
+        assert_eq!(split_archive_extension("a.zx1"), None);
+    }
+
+    #[test]
+    fn listed_volume_extension_wins_over_its_archive() {
+        let mut categories = Categories::default();
+        let id = categories.add("Volumes", CategoryLook::Archive).unwrap();
+        let mut volumes = categories.get(id).clone();
+        volumes.extensions = parse_extensions("z01");
+        categories.update(volumes).unwrap();
+        assert_eq!(categories.classify("a.z01"), id);
+        assert_ne!(categories.classify("a.z02"), id);
     }
 
     #[test]
