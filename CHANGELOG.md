@@ -4,6 +4,28 @@ All notable changes to Downpour are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-11
+
+### Added
+
+- In-progress downloads (`.dppart` and stream track files) are kept in a
+  temporary folder until complete, then moved to the destination folder
+  (including across different drives without overwriting existing files).
+- A **Temporary folder** setting under **Settings -> Saving** (defaults to the
+  app data folder's `temp` subfolder).
+- Split archive volumes (such as `.part1.rar`, `.7z.001`, `.z01`) are
+  classified and captured like their archive format.
+
+### Fixed
+
+- Rejects HTML/text error pages returned in place of binary archives or media
+  files instead of saving them as completed downloads.
+- Deleting stale temporary files on download restart so orphaned track or part
+  files are not left behind.
+- Reports the actual temporary or destination folder when a stream download
+  runs out of disk space.
+- Case-only rename rollback on Windows no longer fails with `AlreadyExists`.
+
 ## [1.1.0] - 2026-11-27
 
 ### Added
@@ -63,5 +85,6 @@ a Firefox add-on.
 - A command line tool, `downpour-cli`.
 - 10 color themes, with the Downpour theme as the default.
 
+[1.2.0]: https://github.com/algometrix/downpour/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/algometrix/downpour/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/algometrix/downpour/releases/tag/v1.0.0

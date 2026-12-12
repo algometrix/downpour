@@ -951,7 +951,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "downpour-app"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "downpour-build",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-build"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "downpour-protocol",
  "winresource",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-cli"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "clap",
  "downpour-build",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "aes",
  "cbc",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-host"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "directories",
  "downpour-build",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-protocol"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "directories",
  "serde",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-setup"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "directories",
  "downpour-build",

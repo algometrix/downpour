@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/downpour-build", "crates/downpour-core", "crates/downpour-protocol", "crates/downpour-host", "crates/downpour-app", "crates/downpour-cli", "crates/downpour-setup"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
