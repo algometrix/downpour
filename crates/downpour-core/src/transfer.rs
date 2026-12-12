@@ -2,9 +2,9 @@
 //!
 //! The controller owns the [`SegmentTable`] and decides when to open another
 //! connection. Each worker fetches one segment, writes it at its offset in a
-//! pre-allocated `.dppart` file, and stops early when a split shrinks its
-//! segment. The part file is renamed to the target only after every byte is
-//! written.
+//! pre-allocated `.dppart` file inside the temporary folder, and stops early
+//! when a split shrinks its segment. The part file is moved to the destination
+//! only after every byte is written.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -21,11 +21,13 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::category::Categories;
-use crate::disk::{self, is_disk_full, NoSpaceCheck};
+use crate::disk::{self, is_disk_full, NoSpaceCheck, ReservedTargets};
 use crate::http::{self, Probe, ScopedContext, TransferError, TransferPlan, Validators};
 use crate::limiter::Throttle;
 use crate::naming::{first_free_path, ChosenStem, FileName};
-use crate::record::{part_path, Destination, DownloadId, DownloadSource, TransferProgress};
+use crate::record::{
+    part_path, temp_part_path, Destination, DownloadId, DownloadSource, TransferProgress,
+};
 use crate::segment::{SegmentLayoutError, SegmentTable, SlotId, SplitConfirmation};
 use crate::server_message::sent_instead_of_file;
 use crate::speed::SpeedMeter;
@@ -54,6 +56,13 @@ pub struct TransferJob {
     pub file_name: FileName,
     pub destination: Destination,
     pub target: Option<PathBuf>,
+    /// Folder where this transfer keeps its in-progress files when starting
+    /// fresh.
+    pub temp_dir: PathBuf,
+    /// Folder where this download already has in-progress files, if any.
+    /// `None` for new downloads or legacy downloads whose `.dppart` lives
+    /// beside `target`.
+    pub saved_temp_dir: Option<PathBuf>,
     pub progress: TransferProgress,
     pub validators: Validators,
     pub max_connections: usize,
@@ -122,6 +131,8 @@ pub struct TransferServices {
     pub throttle: Arc<Throttle>,
     /// Keeps the piece lists of stream downloads.
     pub store: Store,
+    /// Destination paths reserved by unfinished downloads.
+    pub reserved: ReservedTargets,
 }
 
 #[derive(Debug)]
@@ -130,6 +141,9 @@ pub enum TransferEvent {
     Connected {
         file_name: FileName,
         target: PathBuf,
+        /// Folder holding the in-progress files, or `None` when resuming a
+        /// legacy part file beside `target`.
+        temp_dir: Option<PathBuf>,
         validators: Validators,
         progress: TransferProgress,
     },
@@ -293,10 +307,11 @@ async fn prepare(
     cancel: &CancellationToken,
     events: &Events,
 ) -> Result<Prepared, PrepareError> {
-    if let Some(resumed) = reopen_segmented(job, services)? {
+    if let Some((resumed, temp_dir)) = reopen_segmented(job, services)? {
         events.send(TransferEvent::Connected {
             file_name: job.file_name.clone(),
             target: resumed.target.clone(),
+            temp_dir,
             validators: job.validators.clone(),
             progress: resumed.progress(),
         });
@@ -316,14 +331,31 @@ async fn prepare(
             .file_name
             .after_response(probe.server_file_name.as_deref(), &probe.final_url),
     };
-    let (target, part) = match &job.target {
-        Some(target) => (target.clone(), recreate_part_file(target)?),
+    let target = match &job.target {
+        Some(target) => {
+            services.reserved.set(job.id, target.clone());
+            target.clone()
+        }
         None => {
             let directory = job
                 .destination
                 .directory_for(&file_name.value, &job.categories);
-            reserve_target(&directory, &file_name.value)
-                .map_err(|error| PrepareError::Saving { error, directory })?
+            services
+                .reserved
+                .reserve(job.id, &directory, &file_name.value)
+        }
+    };
+    let part_file = temp_part_path(&job.temp_dir, job.id);
+    let part = match create_part_file(&part_file) {
+        Ok(part) => part,
+        Err(error) => {
+            if job.target.is_none() {
+                services.reserved.release(job.id);
+            }
+            return Err(PrepareError::Saving {
+                error,
+                directory: job.temp_dir.clone(),
+            });
         }
     };
 
@@ -336,25 +368,32 @@ async fn prepare(
     } = probe;
     let prepared = match plan {
         TransferPlan::Segmented { size } => {
-            // The whole file is allocated up front, so all of it must fit now.
-            if let Err(error) = check_space(directory_of(&target), size) {
+            // Check destination space first so on a single-volume setup the
+            // user sees their download folder; still check the temp folder
+            // when it lives on a different volume.
+            let space_check = check_space(directory_of(&target), size)
+                .and_then(|()| check_space(&job.temp_dir, size));
+            if let Err(error) = space_check {
                 drop(part);
-                discard_reservation(&target);
+                discard_part_file(&part_file);
+                if job.target.is_none() {
+                    services.reserved.release(job.id);
+                }
                 return Err(error.into());
             }
             if let Err(error) = part.set_len(size) {
                 drop(part);
-                // Only this run's reservation goes. Left behind, it would push
-                // the retry to `clip (1).mp4`.
+                discard_part_file(&part_file);
                 if job.target.is_none() {
-                    discard_reservation(&target);
+                    services.reserved.release(job.id);
                 }
                 return Err(PrepareError::Saving {
                     error: TransferError::Disk(error),
-                    directory: directory_of(&target).to_path_buf(),
+                    directory: job.temp_dir.clone(),
                 });
             }
             Prepared::Segmented(SegmentedRun {
+                id: job.id,
                 final_name: job.final_name.clone(),
                 shared: Arc::new(Shared {
                     table: Mutex::new(SegmentTable::whole_file(size)),
@@ -366,6 +405,7 @@ async fn prepare(
                     accepted_connections: AtomicUsize::new(0),
                     address_served: AtomicBool::new(false),
                 }),
+                part_file,
                 target: target.clone(),
                 first_response: Some(response),
                 max_connections: job.max_connections.max(1),
@@ -374,6 +414,7 @@ async fn prepare(
         }
         TransferPlan::Stream { size } => Prepared::Stream(StreamRun {
             part,
+            part_file,
             target: target.clone(),
             first_response: Some(response),
             size,
@@ -389,6 +430,7 @@ async fn prepare(
     events.send(TransferEvent::Connected {
         file_name: file_name.saved_as(&target),
         target,
+        temp_dir: Some(job.temp_dir.clone()),
         validators,
         progress,
     });
@@ -399,19 +441,21 @@ async fn prepare(
 fn reopen_segmented(
     job: &TransferJob,
     services: &TransferServices,
-) -> Result<Option<SegmentedRun>, PrepareError> {
+) -> Result<Option<(SegmentedRun, Option<PathBuf>)>, PrepareError> {
     let (TransferProgress::Segmented { size, segments }, Some(target)) =
         (&job.progress, &job.target)
     else {
         return Ok(None);
     };
-    let part = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(part_path(target))
-    {
+    let (part_file, connected_temp_dir) = match &job.saved_temp_dir {
+        Some(dir) => (temp_part_path(dir, job.id), Some(dir.clone())),
+        // Downloads saved before temp folders existed kept their `.dppart`
+        // beside `target`.
+        None => (part_path(target), None),
+    };
+    let part = match OpenOptions::new().read(true).write(true).open(&part_file) {
         Ok(part) => part,
-        // The user deleted the part file: start over through a fresh probe.
+        // The part file is gone: start over through a fresh probe.
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             tracing::info!(download = %job.id, "part file is gone; starting over");
             return Ok(None);
@@ -419,62 +463,43 @@ fn reopen_segmented(
         Err(error) => return Err(TransferError::Disk(error).into()),
     };
     let table = SegmentTable::from_saved(*size, segments.clone())?;
-    Ok(Some(SegmentedRun {
-        final_name: job.final_name.clone(),
-        shared: Arc::new(Shared {
-            table: Mutex::new(table),
-            part: Arc::new(part),
-            url: job.url.clone(),
-            context: job.context.clone(),
-            validators: job.validators.clone(),
-            services: services.clone(),
-            accepted_connections: AtomicUsize::new(0),
-            address_served: AtomicBool::new(false),
-        }),
-        target: target.clone(),
-        first_response: None,
-        max_connections: job.max_connections.max(1),
-        server_limit: ServerConnectionLimit::Unknown,
-    }))
+    Ok(Some((
+        SegmentedRun {
+            id: job.id,
+            final_name: job.final_name.clone(),
+            shared: Arc::new(Shared {
+                table: Mutex::new(table),
+                part: Arc::new(part),
+                url: job.url.clone(),
+                context: job.context.clone(),
+                validators: job.validators.clone(),
+                services: services.clone(),
+                accepted_connections: AtomicUsize::new(0),
+                address_served: AtomicBool::new(false),
+            }),
+            part_file,
+            target: target.clone(),
+            first_response: None,
+            max_connections: job.max_connections.max(1),
+            server_limit: ServerConnectionLimit::Unknown,
+        },
+        connected_temp_dir,
+    )))
 }
 
-/// Picks a free `name (n).ext` in `dir` and atomically creates its part file,
-/// so two downloads can never write to the same target.
-pub(crate) fn reserve_target(dir: &Path, name: &str) -> Result<(PathBuf, File), TransferError> {
-    std::fs::create_dir_all(dir)?;
-    for _ in 0..MAX_NAME_RESERVATION_ATTEMPTS {
-        let target = first_free_path(dir, name, |path| disk::is_name_taken(path, None));
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(part_path(&target))
-        {
-            Ok(part) => return Ok((target, part)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!("no free file name for {name} in {}", dir.display()),
-    )
-    .into())
-}
-
-/// Gives up a name reserved by [`reserve_target`] when the transfer cannot start.
-fn discard_reservation(target: &Path) {
-    match std::fs::remove_file(part_path(target)) {
+/// Removes a temporary part file when a transfer cannot start.
+fn discard_part_file(path: &Path) {
+    match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            tracing::warn!(path = %target.display(), %error, "could not release a reserved name")
+            tracing::warn!(path = %path.display(), %error, "could not remove temporary part file")
         }
     }
 }
 
-fn recreate_part_file(target: &Path) -> Result<File, TransferError> {
-    if let Some(dir) = target.parent() {
+fn create_part_file(path: &Path) -> Result<File, TransferError> {
+    if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     Ok(OpenOptions::new()
@@ -482,25 +507,36 @@ fn recreate_part_file(target: &Path) -> Result<File, TransferError> {
         .write(true)
         .create(true)
         .truncate(true)
-        .open(part_path(target))?)
+        .open(path)?)
 }
 
 /// Checks that the server sent the file and not a message, then moves the
 /// part file to its final name: the one the user chose while it downloaded,
 /// if any, otherwise `target`'s.
 ///
-/// When it was a message, the download's progress is reset so that a retry
-/// asks the server again. Callers must not report progress after this.
-fn finish_file(
-    target: &Path,
-    final_name: &FinalName,
+/// Runs on a blocking worker so a cross-volume move never stalls other
+/// transfers. When the server sent a message, the download's progress is reset
+/// so that a retry asks the server again. Callers must not report progress
+/// after this.
+async fn finish_file_async(
+    part_file: PathBuf,
+    target: PathBuf,
+    final_name: FinalName,
+    id: DownloadId,
+    reserved: ReservedTargets,
     events: &Events,
 ) -> Result<PathBuf, TransferError> {
     let name = target
         .file_name()
-        .map(|name| name.to_string_lossy())
+        .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if let Some(message) = sent_instead_of_file(&name, &part_path(target))? {
+    let part_check = part_file.clone();
+    let server_message =
+        tokio::task::spawn_blocking(move || sent_instead_of_file(&name, &part_check))
+            .await
+            .map_err(|e| TransferError::Disk(io::Error::other(e)))??;
+    if let Some(message) = server_message {
+        discard_part_file(&part_file);
         // Every byte counts as received, so a retry would only finish the same
         // message again. Without progress it asks the server anew.
         events.send(TransferEvent::Progress {
@@ -510,31 +546,53 @@ fn finish_file(
         });
         return Err(message.into());
     }
-    finalize_as(target, final_name.close())
+    let chosen = final_name.close();
+    finalize_as_async(part_file, target, chosen, id, reserved).await
 }
 
-/// Moves the finished part file to `target`'s name, with the `chosen` stem
+/// Moves the finished `part_file` to `target`'s name on a blocking thread,
+/// with the `chosen` stem if any.
+pub(crate) async fn finalize_as_async(
+    part_file: PathBuf,
+    target: PathBuf,
+    chosen: Option<ChosenStem>,
+    id: DownloadId,
+    reserved: ReservedTargets,
+) -> Result<PathBuf, TransferError> {
+    tokio::task::spawn_blocking(move || finalize_as(&part_file, &target, chosen, id, &reserved))
+        .await
+        .map_err(|e| TransferError::Disk(io::Error::other(e)))?
+}
+
+/// Moves the finished `part_file` to `target`'s name, with the `chosen` stem
 /// if any: `target` has the extension the server or the stream's container
 /// decided. A file or reservation already there is never replaced; the name
 /// is numbered (`clip (1).mp4`) like any duplicate download.
 pub(crate) fn finalize_as(
+    part_file: &Path,
     target: &Path,
     chosen: Option<ChosenStem>,
+    id: DownloadId,
+    reserved: &ReservedTargets,
 ) -> Result<PathBuf, TransferError> {
     let dir = target.parent().unwrap_or(Path::new("."));
-    let reserved = target
+    let reserved_name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let name = match chosen {
-        Some(stem) => stem.named_like(&reserved).value,
-        None => reserved,
+        Some(stem) => stem.named_like(&reserved_name).value,
+        None => reserved_name,
     };
     for _ in 0..MAX_NAME_RESERVATION_ATTEMPTS {
-        let destination =
-            first_free_path(dir, &name, |path| disk::is_name_taken(path, Some(target)));
-        match disk::rename_without_replacing(&part_path(target), &destination) {
-            Ok(()) => return Ok(destination),
+        let destination = first_free_path(dir, &name, |path| {
+            disk::is_name_taken(path, Some(target)) || reserved.is_taken(path, Some(id))
+        });
+        match disk::move_without_replacing(part_file, &destination) {
+            Ok(()) => {
+                reserved.release(id);
+                return Ok(destination);
+            }
             // Another file arrived there since the check; pick the next name.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
@@ -620,7 +678,9 @@ impl Shared {
 }
 
 struct SegmentedRun {
+    id: DownloadId,
     shared: Arc<Shared>,
+    part_file: PathBuf,
     target: PathBuf,
     final_name: FinalName,
     first_response: Option<Response>,
@@ -743,7 +803,7 @@ impl SegmentedRun {
         self.report(&mut meter, 0, events);
 
         if let Some(error) = fatal {
-            return TransferOutcome::from_error(error, directory_of(&self.target));
+            return TransferOutcome::from_error(error, directory_of(&self.part_file));
         }
         if !self.shared.table().is_complete() {
             return TransferOutcome::Stopped;
@@ -751,15 +811,26 @@ impl SegmentedRun {
         if let Err(error) = self.shared.part.sync_all() {
             return TransferOutcome::from_error(
                 TransferError::Disk(error),
-                directory_of(&self.target),
+                directory_of(&self.part_file),
             );
         }
+        let reserved = self.shared.services.reserved.clone();
         // Every worker has exited, so this drops the last handle to the part
         // file; Windows refuses to rename open files.
         drop(self.shared);
-        match finish_file(&self.target, &self.final_name, events) {
+        let destination_dir = directory_of(&self.target).to_path_buf();
+        match finish_file_async(
+            self.part_file,
+            self.target,
+            self.final_name,
+            self.id,
+            reserved,
+            events,
+        )
+        .await
+        {
             Ok(path) => TransferOutcome::Completed { path },
-            Err(error) => TransferOutcome::from_error(error, directory_of(&self.target)),
+            Err(error) => TransferOutcome::from_error(error, &destination_dir),
         }
     }
 
@@ -919,6 +990,7 @@ async fn receive_segment(
 
 struct StreamRun {
     part: File,
+    part_file: PathBuf,
     target: PathBuf,
     first_response: Option<Response>,
     size: Option<u64>,
@@ -960,20 +1032,30 @@ impl StreamRun {
                     }
                 }
                 Err(error) => {
-                    return TransferOutcome::from_error(error, directory_of(&self.target))
+                    return TransferOutcome::from_error(error, directory_of(&self.part_file))
                 }
             }
         }
         if let Err(error) = part.sync_all() {
             return TransferOutcome::from_error(
                 TransferError::Disk(error),
-                directory_of(&self.target),
+                directory_of(&self.part_file),
             );
         }
         drop(part);
-        match finish_file(&self.target, &job.final_name, events) {
+        let destination_dir = directory_of(&self.target).to_path_buf();
+        match finish_file_async(
+            self.part_file,
+            self.target,
+            job.final_name.clone(),
+            job.id,
+            services.reserved.clone(),
+            events,
+        )
+        .await
+        {
             Ok(path) => TransferOutcome::Completed { path },
-            Err(error) => TransferOutcome::from_error(error, directory_of(&self.target)),
+            Err(error) => TransferOutcome::from_error(error, &destination_dir),
         }
     }
 }
@@ -1039,7 +1121,8 @@ async fn stream_body(
         buffer.extend_from_slice(&chunk);
         if buffer.len() >= FLUSH_THRESHOLD_BYTES {
             let length = buffer.len() as u64;
-            write_at_blocking(Arc::clone(part), offset, std::mem::take(&mut buffer)).await?;
+            let bytes = std::mem::replace(&mut buffer, Vec::with_capacity(FLUSH_THRESHOLD_BYTES));
+            write_at_blocking(Arc::clone(part), offset, bytes).await?;
             offset += length;
         }
     };

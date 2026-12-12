@@ -17,6 +17,8 @@ const HISTORY_FILE: &str = "history.jsonl";
 /// Stream plans list every piece URL, so each lives in its own file
 /// instead of bloating the download list that is saved every few seconds.
 const STREAM_PLANS_DIR: &str = "streams";
+/// Default folder for in-progress `.dppart` and stream track files.
+const TEMP_DIR: &str = "temp";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -49,6 +51,11 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Default folder for in-progress download files.
+    pub fn temp_dir(&self) -> PathBuf {
+        self.dir.join(TEMP_DIR)
     }
 
     pub fn load_downloads(&self) -> Result<Vec<DownloadRecord>, StoreError> {

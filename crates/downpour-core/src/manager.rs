@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::category::{Categories, CategoryId};
-use crate::disk;
+use crate::disk::{self, ReservedTargets};
 use crate::history::CompletedDownload;
 use crate::http::{url_for_logs, RequestContext, Validators};
 use crate::limiter::{DownloadLimit, RateLimiter, Throttle};
@@ -222,6 +222,8 @@ pub struct DownloadManager {
 struct Inner {
     state: Mutex<State>,
     client: Client,
+    /// Destination paths reserved by unfinished downloads.
+    reserved: ReservedTargets,
     /// The speed limit from Settings, shared by the downloads that follow it.
     shared_limit: Arc<RateLimiter>,
     store: Store,
@@ -357,6 +359,11 @@ impl DownloadManager {
                 }
             };
         records.sort_by_key(|record| (record.position, record.id));
+        let reserved = ReservedTargets::new(records.iter().filter_map(|record| {
+            (record.status != DownloadStatus::Completed)
+                .then(|| record.target.as_ref().map(|t| (record.id, t.clone())))
+                .flatten()
+        }));
         let downloads = records
             .into_iter()
             .zip(1..)
@@ -384,6 +391,7 @@ impl DownloadManager {
                     queues,
                 }),
                 client,
+                reserved,
                 shared_limit,
                 store,
                 runtime: runtime.clone(),
@@ -453,6 +461,7 @@ impl DownloadManager {
                 context,
                 destination,
                 target: None,
+                temp_dir: None,
                 progress: TransferProgress::NotStarted,
                 validators: Validators::default(),
                 status: match request.start {
@@ -560,18 +569,22 @@ impl DownloadManager {
     /// Discards downloaded bytes and starts over, e.g. after the server's
     /// file changed. Keeps the reserved target name.
     pub fn restart(&self, id: DownloadId) -> Result<(), ManagerError> {
-        {
+        let stale = {
             let mut state = self.state();
             let entry = state
                 .downloads
                 .get_mut(&id)
                 .ok_or(ManagerError::UnknownDownload(id))?;
             let status = entry.record.status.apply(StatusEvent::Enqueued)?;
+            let mut paths = entry.record.unfinished_files();
+            paths.push(self.inner.store.stream_plan_path(id));
             entry.record.status = status;
             entry.record.progress = TransferProgress::NotStarted;
             entry.record.validators = Validators::default();
-        }
-        forget_stream_plan(&self.inner.store, id);
+            entry.record.temp_dir = None;
+            Leftovers(paths)
+        };
+        delete_leftovers(stale);
         self.changed_and_persist();
         self.start_queued();
         Ok(())
@@ -591,6 +604,7 @@ impl DownloadManager {
                 None
             } else {
                 let entry = state.downloads.remove(&id).expect("entry was just found");
+                self.inner.reserved.release(id);
                 Some(leftovers(&entry.record, files, &self.inner.store))
             }
         };
@@ -636,7 +650,9 @@ impl DownloadManager {
         if !current.is_file() {
             return Err(RenameError::FileMissing(current.to_path_buf()));
         }
-        if disk::is_name_taken(&renamed, Some(current)) {
+        if disk::is_name_taken(&renamed, Some(current))
+            || self.inner.reserved.is_taken(&renamed, Some(id))
+        {
             return Err(RenameError::NameTaken(renamed));
         }
         self.move_finished_file(id, current, &renamed, name)?;
@@ -653,7 +669,9 @@ impl DownloadManager {
         // Checked now, so a clash shows while the user can pick again.
         let name = stem.named_like(&reserved.file_name().unwrap_or_default().to_string_lossy());
         let renamed = folder_of(reserved).join(&name.value);
-        if disk::is_name_taken(&renamed, Some(reserved)) {
+        if disk::is_name_taken(&renamed, Some(reserved))
+            || self.inner.reserved.is_taken(&renamed, Some(id))
+        {
             return Err(RenameError::NameTaken(renamed));
         }
         self.rename_unfinished(id, stem)
@@ -720,7 +738,12 @@ impl DownloadManager {
             }
         };
         if !recorded {
-            return Err(match disk::rename_without_replacing(renamed, current) {
+            let restored = if disk::is_same_file(renamed, current) {
+                std::fs::rename(renamed, current)
+            } else {
+                disk::rename_without_replacing(renamed, current)
+            };
+            return Err(match restored {
                 Ok(()) => RenameError::ChangedMeanwhile,
                 Err(error) => {
                     tracing::error!(%error, path = %renamed.display(), "putting a renamed file back failed");
@@ -1106,6 +1129,10 @@ impl DownloadManager {
     fn launch(&self, entry: &mut Entry, settings: &EngineSettings) {
         transition(&mut entry.record, StatusEvent::Started);
         let record = &entry.record;
+        let temp_dir = record
+            .temp_dir
+            .clone()
+            .unwrap_or_else(|| settings.resolved_temp_dir(&self.inner.store.temp_dir()));
         let job = TransferJob {
             id: record.id,
             url: record.url.clone(),
@@ -1113,6 +1140,8 @@ impl DownloadManager {
             file_name: record.file_name.clone(),
             destination: record.destination.clone(),
             target: record.target.clone(),
+            temp_dir,
+            saved_temp_dir: record.temp_dir.clone(),
             progress: record.progress.clone(),
             validators: record.validators.clone(),
             max_connections: usize::from(settings.connections_per_download),
@@ -1135,6 +1164,7 @@ impl DownloadManager {
             client: self.inner.client.clone(),
             throttle: Arc::clone(&throttle),
             store: self.inner.store.clone(),
+            reserved: self.inner.reserved.clone(),
         };
         let final_name = job.final_name.clone();
         tracing::info!(download = %job.id, "transfer starting");
@@ -1188,11 +1218,13 @@ impl DownloadManager {
             TransferEvent::Connected {
                 file_name,
                 target,
+                temp_dir,
                 validators,
                 progress,
             } => {
                 record.file_name = file_name;
                 record.target = Some(target);
+                record.temp_dir = temp_dir;
                 record.validators = validators;
                 record.progress = progress;
                 transition(record, StatusEvent::Connected);
@@ -1231,7 +1263,9 @@ impl DownloadManager {
                         record.file_name = record.shown_name().saved_as(&path);
                         record.stem_when_finished = None;
                         record.target = Some(path);
+                        record.temp_dir = None;
                         record.finished_at_unix = Some(unix_now());
+                        self.inner.reserved.release(id);
                         transition(record, StatusEvent::Completed);
                         aftermath.completed = Some(record.clone());
                     }
@@ -1261,6 +1295,7 @@ impl DownloadManager {
                 }
                 if let AfterStop::Remove(files) = after_stop {
                     let entry = state.downloads.remove(&id).expect("entry was just found");
+                    self.inner.reserved.release(id);
                     aftermath.leftovers = Some(leftovers(&entry.record, files, &self.inner.store));
                 }
             }
@@ -1389,18 +1424,20 @@ fn transition(record: &mut DownloadRecord, event: StatusEvent) {
 }
 
 fn leftovers(record: &DownloadRecord, files: RemoveFiles, store: &Store) -> Leftovers {
-    let mut paths = match (files, &record.target) {
-        (RemoveFiles::Delete, Some(target)) => {
-            let mut paths = vec![target.clone()];
-            paths.extend(unfinished_files(target));
-            paths
+    let mut paths = Vec::new();
+    match files {
+        RemoveFiles::Delete => {
+            if let Some(target) = &record.target {
+                paths.push(target.clone());
+            }
+            paths.extend(record.unfinished_files());
         }
         // Unfinished pieces are useless without their download entry.
-        (RemoveFiles::Keep, Some(target)) if record.status != DownloadStatus::Completed => {
-            unfinished_files(target)
+        RemoveFiles::Keep if record.status != DownloadStatus::Completed => {
+            paths.extend(record.unfinished_files());
         }
-        _ => Vec::new(),
-    };
+        RemoveFiles::Keep => {}
+    }
     paths.push(store.stream_plan_path(record.id));
     Leftovers(paths)
 }
@@ -1419,6 +1456,18 @@ fn clean_unfinished_name(record: &mut DownloadRecord) -> bool {
         record.file_name = cleaned;
         return true;
     };
+    // Downloads using the temporary folder name their part files by id, so
+    // only the destination path changes. Legacy downloads still have part
+    // files beside `target` that must move with it.
+    if record.temp_dir.is_some() {
+        let directory = target.parent().unwrap_or(std::path::Path::new(""));
+        let moved_to = first_free_path(directory, &cleaned.value, |path| {
+            disk::is_name_taken(path, Some(target))
+        });
+        record.file_name = cleaned.saved_as(&moved_to);
+        record.target = Some(moved_to);
+        return true;
+    }
     match move_unfinished_files(target, &cleaned.value) {
         Ok(moved_to) => {
             record.file_name = cleaned.saved_as(&moved_to);
@@ -1469,10 +1518,6 @@ enum SavedFile {
 
 fn folder_of(path: &std::path::Path) -> &std::path::Path {
     path.parent().unwrap_or(std::path::Path::new(""))
-}
-
-fn forget_stream_plan(store: &Store, id: DownloadId) {
-    delete_leftovers(Leftovers(vec![store.stream_plan_path(id)]));
 }
 
 fn source_for(url: &Url, kind: DownloadKind, default_quality: VideoQuality) -> DownloadSource {

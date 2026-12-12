@@ -1,5 +1,5 @@
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +15,10 @@ const DEFAULT_USER_AGENT: &str = concat!("Downpour/", env!("CARGO_PKG_VERSION"))
 #[serde(default)]
 pub struct EngineSettings {
     pub download_dir: PathBuf,
+    /// Folder for in-progress `.dppart` and stream track files before they
+    /// move to their final destination. `None` uses the app data folder's
+    /// `temp` subfolder.
+    pub temp_dir: Option<PathBuf>,
     /// Save into each category's folder instead of the folder itself.
     pub organize_by_category: bool,
     pub categories: Categories,
@@ -35,6 +39,7 @@ impl Default for EngineSettings {
     fn default() -> Self {
         Self {
             download_dir: default_download_dir(),
+            temp_dir: None,
             organize_by_category: true,
             categories: Categories::default(),
             connections_per_download: 8,
@@ -57,6 +62,11 @@ impl EngineSettings {
             .max_active_downloads
             .clamp(*ACTIVE_DOWNLOAD_RANGE.start(), *ACTIVE_DOWNLOAD_RANGE.end());
         self.download_dir = crate::paths::native(&self.download_dir);
+        self.temp_dir = self
+            .temp_dir
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(crate::paths::native);
         self.ffmpeg_path = self.ffmpeg_path.as_deref().map(crate::paths::native);
         if self.user_agent.trim().is_empty() {
             self.user_agent = DEFAULT_USER_AGENT.to_owned();
@@ -69,6 +79,15 @@ impl EngineSettings {
             None => SpeedLimit::Unlimited,
             Some(kib) => SpeedLimit::kib_per_second(kib),
         }
+    }
+
+    /// Folder where new downloads keep their in-progress files.
+    pub fn resolved_temp_dir(&self, default: &Path) -> PathBuf {
+        self.temp_dir
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default.to_path_buf())
     }
 }
 

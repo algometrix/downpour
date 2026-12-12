@@ -692,11 +692,8 @@ async fn a_half_finished_download_saved_with_escapes_finishes_with_a_clean_name(
     let store = Store::open(dir.join("state")).unwrap();
     let mut records = store.load_downloads().unwrap();
     let old_target = dir.join("downloads").join("My%20Clip.bin");
-    std::fs::rename(
-        downpour_core::record::part_path(records[0].target.as_ref().unwrap()),
-        downpour_core::record::part_path(&old_target),
-    )
-    .unwrap();
+    assert!(records[0].temp_dir.is_some());
+    assert!(!downpour_core::record::part_path(records[0].target.as_ref().unwrap()).exists());
     records[0].file_name = escaped_browser_name("My%20Clip.bin");
     records[0].target = Some(old_target.clone());
 
@@ -711,7 +708,123 @@ async fn a_half_finished_download_saved_with_escapes_finishes_with_a_clean_name(
     assert_eq!(saved.file_name().unwrap(), "My Clip.bin");
     assert_eq!(finished.file_name, "My Clip.bin");
     assert_eq!(std::fs::read(saved).unwrap(), *body);
-    assert!(!downpour_core::record::part_path(&old_target).exists());
+    assert!(!downpour_core::record::temp_part_path(&store.temp_dir(), id).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_progress_part_file_stays_in_temp_folder_until_complete() {
+    let body = sample_body(8 * 1024 * 1024);
+    let server = serve(Arc::clone(&body), RangeSupport::Ranges).await;
+    let dir = temp_dir("temp-folder");
+    let custom_temp = dir.join("custom-temp");
+    let store = Store::open(dir.join("state")).unwrap();
+    let settings = EngineSettings {
+        download_dir: dir.join("downloads"),
+        temp_dir: Some(custom_temp.clone()),
+        organize_by_category: false,
+        connections_per_download: 4,
+        ..EngineSettings::default()
+    };
+    let manager = DownloadManager::start(
+        store,
+        Vec::new(),
+        settings,
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+
+    let id = manager
+        .add(NewDownload::from_user(
+            server.url.clone(),
+            Some("movie.bin"),
+            None,
+            StartMode::Queue,
+        ))
+        .unwrap();
+    wait_for(&manager, Duration::from_secs(30), |v| {
+        v.received > 1024 * 1024
+    })
+    .await;
+    manager.pause(id).unwrap();
+    let paused = wait_for(&manager, Duration::from_secs(10), |v| {
+        v.status == DownloadStatus::Paused
+    })
+    .await;
+    assert!(paused.received < body.len() as u64);
+
+    // While paused, the part file lives in the temp folder and nothing is in downloads/.
+    let temp_part = downpour_core::record::temp_part_path(&custom_temp, id);
+    assert!(temp_part.is_file(), "part file should be in temp folder");
+    let downloads_dir = dir.join("downloads");
+    let in_downloads =
+        downloads_dir.exists() && std::fs::read_dir(&downloads_dir).unwrap().next().is_some();
+    assert!(
+        !in_downloads,
+        "destination folder must stay clean while downloading"
+    );
+
+    manager.resume(id).unwrap();
+    let finished = wait_for(&manager, Duration::from_secs(30), |v| {
+        v.status == DownloadStatus::Completed
+    })
+    .await;
+    let saved = finished.target.unwrap();
+    assert_eq!(saved, downloads_dir.join("movie.bin"));
+    assert_eq!(std::fs::read(&saved).unwrap(), *body);
+    assert!(
+        !temp_part.exists(),
+        "temp part file must be moved away once complete"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_part_file_beside_target_still_resumes_and_completes() {
+    let body = sample_body(8 * 1024 * 1024);
+    let server = serve(Arc::clone(&body), RangeSupport::Ranges).await;
+    let dir = temp_dir("legacy-part-resume");
+    let manager = manager_in(&dir, 4);
+    let id = manager
+        .add(NewDownload::from_user(
+            server.url.clone(),
+            Some("legacy.bin"),
+            None,
+            StartMode::Queue,
+        ))
+        .unwrap();
+    wait_for(&manager, Duration::from_secs(30), |v| {
+        v.received > 1024 * 1024
+    })
+    .await;
+    manager.pause(id).unwrap();
+    wait_for(&manager, Duration::from_secs(10), |v| {
+        v.status == DownloadStatus::Paused
+    })
+    .await;
+    manager.shutdown(Duration::from_secs(5));
+    drop(manager);
+
+    // Move the part file beside `target` and clear `temp_dir` to simulate a
+    // download saved before temporary folders existed.
+    let store = Store::open(dir.join("state")).unwrap();
+    let mut records = store.load_downloads().unwrap();
+    let target = records[0].target.clone().unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let temp_part =
+        downpour_core::record::temp_part_path(records[0].temp_dir.as_ref().unwrap(), id);
+    let legacy_part = downpour_core::record::part_path(&target);
+    std::fs::rename(&temp_part, &legacy_part).unwrap();
+    records[0].temp_dir = None;
+
+    let restarted = manager_with_saved_list(&dir, 4, records);
+    restarted.resume(id).unwrap();
+    let finished = wait_for(&restarted, Duration::from_secs(30), |v| {
+        v.status == DownloadStatus::Completed
+    })
+    .await;
+    let saved = finished.target.unwrap();
+    assert_eq!(saved, target);
+    assert_eq!(std::fs::read(&saved).unwrap(), *body);
+    assert!(!legacy_part.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -853,7 +966,12 @@ async fn file_too_large_for_disk_waits_for_space() {
     assert_eq!(directory, dir.join("downloads"));
     // Nothing was allocated and the reserved name was given back.
     assert!(view.target.is_none());
-    let leftovers: Vec<_> = std::fs::read_dir(&directory).unwrap().collect();
+    let temp_dir = dir.join("state").join("temp");
+    let leftovers: Vec<_> = if temp_dir.exists() {
+        std::fs::read_dir(&temp_dir).unwrap().collect()
+    } else {
+        Vec::new()
+    };
     assert!(leftovers.is_empty(), "files left behind: {leftovers:?}");
 }
 
@@ -1541,6 +1659,7 @@ async fn a_name_taken_before_the_download_finishes_is_refused() {
         ..
     } = running_download("rename-running-taken").await;
     let other = reserved.with_file_name("other.bin");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
     std::fs::write(&other, b"keep me").unwrap();
 
     let error = manager.rename_file(id, "other").unwrap_err();
@@ -1561,6 +1680,7 @@ async fn a_name_taken_while_downloading_gets_a_number() {
     } = running_download("rename-taken-later").await;
     manager.rename_file(id, "other").unwrap();
     let other = reserved.with_file_name("other.bin");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
     std::fs::write(&other, b"keep me").unwrap();
 
     let done = finish(&manager, id).await;

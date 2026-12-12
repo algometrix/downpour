@@ -175,6 +175,12 @@ pub struct DownloadRecord {
     pub destination: Destination,
     /// Final path, fixed once the first transfer reserved it on disk.
     pub target: Option<PathBuf>,
+    /// Folder holding this download's in-progress `.dppart` and track files.
+    /// `None` before the first transfer starts, once completed, or for
+    /// downloads saved before unfinished files moved into a temporary folder
+    /// (those live beside `target`).
+    #[serde(default)]
+    pub temp_dir: Option<PathBuf>,
     pub progress: TransferProgress,
     pub validators: Validators,
     pub status: DownloadStatus,
@@ -272,6 +278,20 @@ impl DownloadRecord {
                 .directory_for(&self.file_name.value, categories),
         }
     }
+
+    /// All in-progress files this download may have on disk: in its temporary
+    /// folder and, for downloads saved before temp folders existed, beside
+    /// `target`.
+    pub fn unfinished_files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        if let Some(temp_dir) = &self.temp_dir {
+            files.extend(temp_unfinished_files(temp_dir, self.id));
+        }
+        if let Some(target) = &self.target {
+            files.extend(unfinished_files(target));
+        }
+        files
+    }
 }
 
 /// What a rename changes: the stem. The extension stays the file's own.
@@ -290,7 +310,27 @@ pub enum RenameExtension {
     DecidedOnSave,
 }
 
-/// The in-progress file that becomes `target` when the download completes.
+/// The in-progress file for `id` inside `temp_dir`, moved to `target` once
+/// the download completes.
+pub fn temp_part_path(temp_dir: &Path, id: DownloadId) -> PathBuf {
+    temp_dir.join(format!("{}.dppart", id.0))
+}
+
+/// Where track `index` of video stream `id` is written inside `temp_dir`
+/// before the merge.
+pub fn temp_track_path(temp_dir: &Path, id: DownloadId, index: usize) -> PathBuf {
+    temp_dir.join(format!("{}.track{index}.dppart", id.0))
+}
+
+/// The part file and any stream track files for `id` inside `temp_dir`.
+pub fn temp_unfinished_files(temp_dir: &Path, id: DownloadId) -> Vec<PathBuf> {
+    std::iter::once(temp_part_path(temp_dir, id))
+        .chain((0..MAX_STREAM_TRACKS).map(|index| temp_track_path(temp_dir, id, index)))
+        .collect()
+}
+
+/// Legacy in-progress path beside `target`, kept for resuming and cleaning up
+/// downloads saved before unfinished files moved into a temporary folder.
 pub fn part_path(target: &Path) -> PathBuf {
     let mut path = target.as_os_str().to_owned();
     path.push(".dppart");

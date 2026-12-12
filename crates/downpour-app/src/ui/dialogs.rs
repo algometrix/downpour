@@ -341,6 +341,7 @@ impl RenameFileForm {
 pub struct SettingsForm {
     base: AppSettings,
     download_dir: String,
+    temp_dir: String,
     organize_by_category: bool,
     connections: u8,
     limit_speed: bool,
@@ -372,6 +373,11 @@ impl SettingsForm {
         Self {
             base: settings.clone(),
             download_dir: engine.download_dir.display().to_string(),
+            temp_dir: engine
+                .temp_dir
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
             organize_by_category: engine.organize_by_category,
             connections: engine.connections_per_download,
             limit_speed: engine.speed_limit_kib_per_second.is_some(),
@@ -401,6 +407,7 @@ impl SettingsForm {
         if let Some(folder) = chosen_folder(&self.download_dir) {
             settings.engine.download_dir = folder;
         }
+        settings.engine.temp_dir = chosen_folder(&self.temp_dir);
         settings.engine.organize_by_category = self.organize_by_category;
         settings.engine.connections_per_download = self.connections;
         settings.engine.speed_limit_kib_per_second = if self.limit_speed {
@@ -2067,6 +2074,12 @@ fn settings(ui: &mut Ui, form: &mut SettingsForm) -> Option<DialogCommand> {
 
             settings_card(ui, "Saving", |ui| {
                 folder_picker(ui, "Download folder", &mut form.download_dir, "");
+                ui.add_space(10.0);
+                folder_picker(ui, "Temporary folder", &mut form.temp_dir, "App data folder");
+                hint(
+                    ui,
+                    "In-progress downloads stay here until complete, then move to the download folder.",
+                );
                 ui.add_space(10.0);
                 toggle_row(
                     ui,

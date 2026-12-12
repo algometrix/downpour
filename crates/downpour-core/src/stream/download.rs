@@ -26,11 +26,14 @@ use crate::disk::{free_space, is_disk_full, NoSpace};
 use crate::http::{url_for_logs, ScopedContext, TransferError, Validators};
 use crate::limiter::Throttle;
 use crate::naming::FileName;
-use crate::record::{part_path, track_path, TrackProgress, TransferProgress};
+use crate::record::{
+    part_path, temp_part_path, temp_track_path, track_path, DownloadId, TrackProgress,
+    TransferProgress,
+};
 use crate::speed::SpeedMeter;
 use crate::transfer::{
-    check_space, directory_of, finalize_as, reserve_target, write_at_blocking, Events,
-    TransferEvent, TransferJob, TransferOutcome, TransferServices,
+    check_space, directory_of, finalize_as_async, write_at_blocking, Events, TransferEvent,
+    TransferJob, TransferOutcome, TransferServices,
 };
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
@@ -142,6 +145,60 @@ pub(crate) async fn run(
     }
 }
 
+/// Where a stream download stores its in-progress track and merged part files.
+enum WorkPaths {
+    Temp { dir: PathBuf, id: DownloadId },
+    Legacy { target: PathBuf },
+}
+
+impl WorkPaths {
+    fn for_job(job: &TransferJob, target: &Path) -> Self {
+        if let Some(dir) = &job.saved_temp_dir {
+            return Self::Temp {
+                dir: dir.clone(),
+                id: job.id,
+            };
+        }
+        if job.target.is_some() && track_path(target, 0).exists() {
+            return Self::Legacy {
+                target: target.to_path_buf(),
+            };
+        }
+        Self::Temp {
+            dir: job.temp_dir.clone(),
+            id: job.id,
+        }
+    }
+
+    fn dir(&self) -> &Path {
+        match self {
+            Self::Temp { dir, .. } => dir,
+            Self::Legacy { target } => directory_of(target),
+        }
+    }
+
+    fn part_file(&self) -> PathBuf {
+        match self {
+            Self::Temp { dir, id } => temp_part_path(dir, *id),
+            Self::Legacy { target } => part_path(target),
+        }
+    }
+
+    fn track_file(&self, index: usize) -> PathBuf {
+        match self {
+            Self::Temp { dir, id } => temp_track_path(dir, *id, index),
+            Self::Legacy { target } => track_path(target, index),
+        }
+    }
+
+    fn connected_temp_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::Temp { dir, .. } => Some(dir.clone()),
+            Self::Legacy { .. } => None,
+        }
+    }
+}
+
 async fn download(
     job: &TransferJob,
     quality: VideoQuality,
@@ -155,40 +212,53 @@ async fn download(
     });
     let output = OutputFormat::choose(&plan, job.ffmpeg.as_deref())?;
     let target = match &job.target {
-        Some(target) => target.clone(),
+        Some(target) => {
+            services.reserved.set(job.id, target.clone());
+            target.clone()
+        }
         None => {
             let file_name = stream_file_name(&job.file_name, output.extension());
             let directory = job
                 .destination
                 .directory_for(&file_name.value, &job.categories);
-            reserve_target(&directory, &file_name.value)?.0
+            services
+                .reserved
+                .reserve(job.id, &directory, &file_name.value)
         }
     };
-    let directory = directory_of(&target).to_path_buf();
-    download_into(job, &plan, output, &target, services, cancel, events)
-        .await
-        .map_err(|error| error.located(&directory))
+    let work = WorkPaths::for_job(job, &target);
+    let result = download_into(job, &plan, output, &target, &work, services, cancel, events).await;
+    if result.is_err() && job.target.is_none() {
+        services.reserved.release(job.id);
+    }
+    result
 }
 
-/// Downloads every track next to `target`, then joins them into it.
+/// Downloads every track into `work`, then joins and moves it to `target`.
+#[allow(clippy::too_many_arguments)]
 async fn download_into(
     job: &TransferJob,
     plan: &StreamPlan,
     output: OutputFormat,
     target: &Path,
+    work: &WorkPaths,
     services: &TransferServices,
     cancel: &CancellationToken,
     events: &Events,
 ) -> Result<PathBuf, StreamRunError> {
-    let directory = directory_of(target);
+    let dest_dir = directory_of(target);
+    let work_dir = work.dir();
     // The final size is unknown until the pieces arrive; a full disk midway
     // is still caught by the writes themselves.
-    check_space(directory, 0)?;
-    let (files, tracks) = open_tracks(plan, &job.progress, target)?;
+    check_space(work_dir, 0)?;
+    check_space(dest_dir, 0)?;
+    let (files, tracks) = open_tracks(plan, &job.progress, work)
+        .map_err(|error| StreamRunError::from(error).located(work_dir))?;
     let mut status = RunStatus::new(tracks, events);
     events.send(TransferEvent::Connected {
         file_name: job.file_name.saved_as(target),
         target: target.to_path_buf(),
+        temp_dir: work.connected_temp_dir(),
         validators: Validators::default(),
         progress: status.progress(),
     });
@@ -203,22 +273,34 @@ async fn download_into(
             fetcher: &fetcher,
             cancel,
         };
-        run.download(&mut status, connections).await?;
+        run.download(&mut status, connections)
+            .await
+            .map_err(|error| error.located(work_dir))?;
     }
     status.report(0);
     // Windows refuses to rename or let ffmpeg replace files that are open.
     drop(files);
 
-    // Merging writes a second copy before the tracks are deleted.
+    // Merging writes a second copy in `work_dir` before the tracks are deleted.
     let track_bytes: u64 = status.tracks.iter().map(|track| track.bytes).sum();
     if matches!(output, OutputFormat::Remuxed(_)) {
-        check_space(directory, track_bytes)?;
+        check_space(work_dir, track_bytes)?;
     }
     events.send(TransferEvent::Merging);
-    assemble(plan, output, job.ffmpeg.as_deref(), target, cancel).await?;
+    assemble(plan, output, job.ffmpeg.as_deref(), work, cancel)
+        .await
+        .map_err(|error| error.located(work_dir))?;
     // A stem chosen while the stream downloaded takes the container's
     // extension from `target`.
-    let path = finalize_as(target, job.final_name.close())?;
+    let path = finalize_as_async(
+        work.part_file(),
+        target.to_path_buf(),
+        job.final_name.close(),
+        job.id,
+        services.reserved.clone(),
+    )
+    .await
+    .map_err(|error| StreamRunError::from(error).located(dest_dir))?;
     forget_plan(services, job);
     Ok(path)
 }
@@ -319,7 +401,7 @@ type OpenedTracks = (Vec<Arc<File>>, Vec<TrackProgress>);
 fn open_tracks(
     plan: &StreamPlan,
     saved: &TransferProgress,
-    target: &Path,
+    work: &WorkPaths,
 ) -> io::Result<OpenedTracks> {
     let saved_tracks = match saved {
         TransferProgress::Media { tracks }
@@ -332,13 +414,11 @@ fn open_tracks(
         }
         _ => None,
     };
-    if let Some(dir) = target.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    std::fs::create_dir_all(work.dir())?;
     let mut files = Vec::with_capacity(plan.tracks.len());
     let mut progress = Vec::with_capacity(plan.tracks.len());
     for (index, track) in plan.tracks.iter().enumerate() {
-        let path = track_path(target, index);
+        let path = work.track_file(index);
         let fresh = TrackProgress {
             role: track.role,
             pieces_total: track.pieces.len(),
@@ -390,23 +470,24 @@ async fn assemble(
     plan: &StreamPlan,
     output: OutputFormat,
     ffmpeg: Option<&Path>,
-    target: &Path,
+    work: &WorkPaths,
     cancel: &CancellationToken,
 ) -> Result<(), StreamRunError> {
     let tracks: Vec<PathBuf> = (0..plan.tracks.len())
-        .map(|index| track_path(target, index))
+        .map(|index| work.track_file(index))
         .collect();
+    let part = work.part_file();
     match output {
         OutputFormat::Remuxed(muxer) => {
             let ffmpeg = ffmpeg.ok_or(FfmpegRequired)?;
-            mux::remux(ffmpeg, &tracks, &part_path(target), muxer, cancel).await?;
+            mux::remux(ffmpeg, &tracks, &part, muxer, cancel).await?;
             for track in &tracks {
                 if let Err(error) = std::fs::remove_file(track) {
                     tracing::warn!(path = %track.display(), %error, "could not delete a merged track");
                 }
             }
         }
-        OutputFormat::AsDownloaded(_) => std::fs::rename(&tracks[0], part_path(target))?,
+        OutputFormat::AsDownloaded(_) => std::fs::rename(&tracks[0], &part)?,
     }
     Ok(())
 }
@@ -607,7 +688,9 @@ impl TrackRun<'_> {
             self.fetcher.count(chunk.len()).await;
             buffer.extend_from_slice(&chunk);
             if buffer.len() >= FLUSH_THRESHOLD_BYTES {
-                self.append(std::mem::take(&mut buffer), status).await?;
+                let bytes =
+                    std::mem::replace(&mut buffer, Vec::with_capacity(FLUSH_THRESHOLD_BYTES));
+                self.append(bytes, status).await?;
                 status.report_if_due(1);
             }
         }
