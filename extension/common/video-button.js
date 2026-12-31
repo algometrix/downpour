@@ -39,6 +39,10 @@
   //   { kind: "notice", outcome: "done" | "error", message }.
   let status = { kind: "idle" };
   let choices = []; // the stream's qualities, best first
+  let sizeBytes = null; // of the file a click downloads; null when unknown
+  // Only the newest reply may set `choices` or `sizeBytes`.
+  let latestChoicesRequest = 0;
+  let latestSizeRequest = 0;
   let menuOpen = false;
   let noticeTimer = null;
   // The latest pointer position, checked once per animation frame.
@@ -217,7 +221,7 @@
     });
     host.addEventListener("mouseenter", () => {
       clearTimeout(hideTimer);
-      refreshChoices();
+      refreshOffer();
     });
     host.addEventListener("mouseleave", scheduleHide);
     render();
@@ -267,9 +271,8 @@
       current = video;
       clearTimeout(noticeTimer);
       status = { kind: "idle" };
-      choices = [];
-      menuOpen = false;
-      refreshChoices();
+      forgetOffer();
+      refreshOffer();
     }
     host.style.display = "block";
     render();
@@ -341,15 +344,14 @@
     return current?.videoHeight > 0 ? current.videoHeight : undefined;
   }
 
-  /** Draws the button from `status`, `choices`, and `menuOpen`. */
+  /** Draws the button from `status`, `choices`, `sizeBytes`, and `menuOpen`. */
   function render() {
     if (!parts) return;
-    const shownHeight = heightToShow();
     const look = status.kind === "notice" ? status.outcome : status.kind;
     parts.bar.dataset.state = look;
     parts.icon.innerHTML = ICONS[look];
     parts.main.title = look === "done" ? "Sent to Downpour" : TITLE;
-    parts.label.textContent = shownHeight ? `${shownHeight}p` : "";
+    parts.label.textContent = DownpourRules.videoButtonLabel(heightToShow(), sizeBytes);
     parts.more.hidden = choices.length < 2;
     parts.more.setAttribute("aria-expanded", String(menuOpen));
     parts.menu.hidden = !menuOpen;
@@ -359,25 +361,61 @@
     place();
   }
 
+  /** Forgets what was offered: it may be that of the video played before. */
+  function forgetOffer() {
+    choices = [];
+    sizeBytes = null;
+    menuOpen = false;
+  }
+
   /**
-   * Asks which qualities the video's stream has. A stream is often found
-   * only after the player loads it, so this runs again when the pointer
-   * comes back to the button.
+   * Asks what the video offers. A stream or file is often found only after
+   * the player loads it, so this runs again once the video has loaded and
+   * when the pointer comes back to the button. The size may need a request
+   * to the server, so the qualities do not wait for it.
    */
+  function refreshOffer() {
+    refreshChoices();
+    refreshSize();
+  }
+
   async function refreshChoices() {
     const video = current;
     if (!video) return;
+    latestChoicesRequest += 1;
+    const request = latestChoicesRequest;
+    const playing = playingIn(video);
     const reply = await askQualities(video);
-    if (video !== current || !Array.isArray(reply?.choices)) return;
+    // A player can load another video into the same element meanwhile.
+    if (request !== latestChoicesRequest || video !== current || playing.src !== sourceOf(video)) return;
+    if (!Array.isArray(reply?.choices)) return;
     choices = reply.choices;
     if (choices.length < 2) menuOpen = false;
+    render();
+  }
+
+  async function refreshSize() {
+    const video = current;
+    if (!video) return;
+    latestSizeRequest += 1;
+    const request = latestSizeRequest;
+    const playing = playingIn(video);
+    let reply;
+    try {
+      reply = await browser.runtime.sendMessage({ type: "video-size", ...playing });
+    } catch (error) {
+      console.warn("Downpour: could not get the video's size", error);
+      return;
+    }
+    if (request !== latestSizeRequest || video !== current || playing.src !== sourceOf(video)) return;
+    sizeBytes = reply?.sizeBytes ?? null;
     render();
   }
 
   /** What the add-on knows about the video's stream, or null when it could not ask. */
   async function askQualities(video) {
     try {
-      return await browser.runtime.sendMessage({ type: "video-qualities", src: sourceOf(video) });
+      return await browser.runtime.sendMessage({ type: "video-qualities", ...playingIn(video) });
     } catch (error) {
       // The button still downloads the best quality, just without a menu.
       console.warn("Downpour: could not list the video's qualities", error);
@@ -416,6 +454,11 @@
     return video.currentSrc || video.src;
   }
 
+  /** What the background needs to know of the video. */
+  function playingIn(video) {
+    return { src: sourceOf(video), playingHeight: DownpourRules.nominalHeight(video.videoWidth, video.videoHeight) };
+  }
+
   /** Sends the video to the app; `quality` undefined means the best. */
   async function download(quality) {
     const video = current;
@@ -425,7 +468,7 @@
     render();
     let reply;
     try {
-      reply = await browser.runtime.sendMessage({ type: "download-video", src: sourceOf(video), quality });
+      reply = await browser.runtime.sendMessage({ type: "download-video", ...playingIn(video), quality });
     } catch (error) {
       reply = { type: "error", message: String(error?.message ?? error) };
     }
@@ -492,6 +535,15 @@
     if (event.target === current) render();
   }
 
+  function onVideoLoaded(event) {
+    if (event.target === current) {
+      forgetOffer();
+      render();
+      refreshOffer();
+    }
+    onVideoReady(event);
+  }
+
   // A video that loads under a pointer that is not moving would otherwise
   // wait for the next mouse move; check the last known position again.
   function onVideoReady(event) {
@@ -520,7 +572,7 @@
   // or the qualities of the one the button shows.
   function onBackgroundMessage(message) {
     if (message?.type !== "media-changed" || !enabled) return;
-    if (current) refreshChoices();
+    if (current) refreshOffer();
     pinMainVideo();
   }
 
@@ -531,7 +583,7 @@
   window.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true });
   window.addEventListener("keydown", onKeyDown, { capture: true });
   document.addEventListener("play", onPlay, { capture: true });
-  document.addEventListener("loadedmetadata", onVideoReady, { capture: true });
+  document.addEventListener("loadedmetadata", onVideoLoaded, { capture: true });
   // A video's height is known once it loads and changes when the player
   // switches quality; the label follows it.
   document.addEventListener("resize", onVideoResize, { capture: true });

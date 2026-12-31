@@ -166,8 +166,11 @@ const DownpourRules = (() => {
     if (isStreamSegment(url, mime)) {
       return null;
     }
-    const range = headerValue(responseHeaders, "content-range").match(/\/(\d+)\s*$/);
-    const sizeBytes = positiveLength(range ? range[1] : headerValue(responseHeaders, "content-length"));
+    // A partial response's own length is that of the piece, not of the file.
+    const wholeLength = statusCode === 206
+      ? headerValue(responseHeaders, "content-range").match(/\/(\d+)\s*$/)?.[1] ?? ""
+      : headerValue(responseHeaders, "content-length");
+    const sizeBytes = positiveLength(wholeLength);
     if (sizeBytes !== null && sizeBytes < MIN_MEDIA_BYTES) {
       return null;
     }
@@ -845,6 +848,160 @@ const DownpourRules = (() => {
     return [best, ...others];
   }
 
+  // Some players hold one file per quality, listed in a config in the page,
+  // while the browser only fetches the one playing. Each address has its label
+  // in a second entry: `low: 'https://…/7.mp4', low_text: '480p'`.
+  const CONFIG_ENTRY = /\b(\w+)\s*:\s*'([^']*)'/g;
+  const LABEL_SUFFIX = "_text";
+  // Every such config holds it; the page's other scripts are not read.
+  const PLAYER_CONFIG_MARKER = LABEL_SUFFIX;
+  const VIDEO_FILE_PATH = /\.(?:mp4|m4v|webm|mkv|mov)\/*$/i;
+  // "720p", "1080p HD"; labels such as "4K" and "HQ" carry no height.
+  const HEIGHT_LABEL = /^\s*(\d{3,4})p/i;
+  // The file's own name often tells what such a label does not: "7_720p.mp4".
+  const HEIGHT_IN_FILE_NAME = /[_-](\d{3,4})p\.[a-z0-9]+\/*$/i;
+
+  function playerFileHeight(label, url) {
+    const height = HEIGHT_LABEL.exec(label ?? "")?.[1] ?? HEIGHT_IN_FILE_NAME.exec(url.pathname)?.[1];
+    return height ? Number(height) : null;
+  }
+
+  /**
+   * The quality a video of this size is named after ("720p"): its shorter
+   * side, or what that side would be at 16:9 when the picture is wider
+   * (films are often 1280x536). 0 while the size is not known.
+   */
+  function nominalHeight(width, height) {
+    const shorter = Math.min(width, height);
+    const longer = Math.max(width, height);
+    return Math.max(shorter, Math.round((longer * 9) / 16));
+  }
+
+  /** Tallest first, one file per height; the first listed wins. */
+  function tallestFirst(files) {
+    const byHeight = new Map();
+    for (const file of files) {
+      if (!byHeight.has(file.height)) byHeight.set(file.height, file);
+    }
+    return [...byHeight.values()].sort((a, b) => b.height - a.height);
+  }
+
+  /**
+   * The files a player config in `script` lists, one per quality, in its
+   * order; empty when it lists none. A height is null when neither the label
+   * nor the file name tells it. Values that are not plain http(s) addresses
+   * of a video file are left out.
+   * @returns {Array<{height: number | null, url: string}>}
+   */
+  function playerFilesInScript(script) {
+    const values = new Map();
+    for (const [, key, value] of String(script ?? "").matchAll(CONFIG_ENTRY)) {
+      if (!values.has(key)) values.set(key, value);
+    }
+    const files = [];
+    for (const [key, value] of values) {
+      const label = values.get(key + LABEL_SUFFIX);
+      const url = label === undefined ? null : parseHttpUrl(value);
+      if (!url || !VIDEO_FILE_PATH.test(url.pathname)) continue;
+      files.push({ height: playerFileHeight(label, url), url: url.href });
+    }
+    return files;
+  }
+
+  /** The files of the first script that lists any. */
+  function playerFilesInScripts(scripts) {
+    for (const script of scripts ?? []) {
+      const files = playerFilesInScript(script);
+      if (files.length > 0) return files;
+    }
+    return [];
+  }
+
+  /**
+   * The file an address names, without the query: players add tokens and
+   * cache breakers to the address they play.
+   */
+  function fileIdentity(url) {
+    const parsed = parseHttpUrl(url);
+    return parsed ? parsed.origin + parsed.pathname.replace(/\/+$/, "") : null;
+  }
+
+  function listedFile(files, url) {
+    const identity = fileIdentity(url);
+    return identity === null ? undefined : files.find((file) => fileIdentity(file.url) === identity);
+  }
+
+  /**
+   * What a video offers its button, with the heights to show:
+   *   { kind: "stream", source }       a stream, which carries its qualities
+   *   { kind: "player-files", files }  one file per quality, tallest first
+   *   { kind: "file", source }         the single file the video plays
+   * or null when nothing is known yet. A frame may hold other players (ads,
+   * previews), so the player's files count only when the video plays one of
+   * them, or plays nothing known yet. A listed file without a height takes
+   * the height it plays at, and the playing file its size. Until that is known the file is offered alone, as
+   * the others may be worse; other files without a height cannot be ranked
+   * and are left out.
+   * @param {object | null} source what pickVideoSource found for the video
+   * @param {Array<{height: number | null, url: string}>} files from playerFilesInScripts
+   * @param {number | undefined} playingHeight the nominal height the video plays at, once known
+   */
+  function videoOffer(source, files, playingHeight) {
+    if (source?.kind === "stream") {
+      return { kind: "stream", source, heights: source.heights ?? [] };
+    }
+    const playing = source ? listedFile(files, source.url) : undefined;
+    const playingFileHeight = playing?.height ?? (playingHeight > 0 ? playingHeight : null);
+    if (source && (!playing || playingFileHeight === null)) {
+      return { kind: "file", source, heights: [] };
+    }
+    const measured = files.map((file) => (file === playing ? { ...file, height: playingFileHeight, size: source.size } : file));
+    const ranked = tallestFirst(measured.filter((file) => file.height !== null));
+    return ranked.length > 0
+      ? { kind: "player-files", files: ranked, heights: ranked.map((file) => file.height) }
+      : null;
+  }
+
+  /**
+   * The media entry to send for a quality the button picked. A player's
+   * files become the one file of that quality: the tallest for the best,
+   * else the tallest not above the asked height, else the shortest.
+   * @param {object} offer from videoOffer, not null
+   * @param {object} quality a quality parseQuality accepted
+   */
+  function sourceForQuality(offer, quality) {
+    if (offer.kind !== "player-files") {
+      return offer.source;
+    }
+    const { files } = offer;
+    const file = quality.kind === "max_height"
+      ? files.find((candidate) => candidate.height <= quality.pixels) ?? files[files.length - 1]
+      : files[0];
+    return { kind: "file", url: file.url, fileName: fileNameFromUrl(file.url), size: file.size };
+  }
+
+  /**
+   * The file whose size the button shows: the best quality's.
+   * Null for a stream, whose playlist does not say, when nothing is known,
+   * and for a file on this computer that the settings leave alone.
+   */
+  function fileToMeasure(offer, pageUrl, settings) {
+    if (!offer || offer.kind === "stream") return null;
+    const file = sourceForQuality(offer, BEST_QUALITY);
+    return isIgnoredLocalVideo(file.url, pageUrl, settings) ? null : file;
+  }
+
+  /**
+   * The video button's text: the height and size of what a click downloads,
+   * each only when known.
+   */
+  function videoButtonLabel(height, sizeBytes) {
+    const parts = [];
+    if (height) parts.push(`${height}p`);
+    if (sizeBytes) parts.push(formatBytes(sizeBytes));
+    return parts.join(" · ");
+  }
+
   function formatBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes < 0) {
       return "size unknown";
@@ -967,6 +1124,13 @@ const DownpourRules = (() => {
     qualitySummary,
     parseQuality,
     videoQualityChoices,
+    PLAYER_CONFIG_MARKER,
+    playerFilesInScripts,
+    videoOffer,
+    sourceForQuality,
+    nominalHeight,
+    fileToMeasure,
+    videoButtonLabel,
     pickVideoSource,
     needsPlaylistRead,
     streamToReread,

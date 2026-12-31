@@ -51,9 +51,21 @@ test("media detection", () => {
     rules.mediaFromResponse(headers({ "Content-Type": "video/mp4", "Content-Range": "bytes 0-1/9000000" }), 206).sizeBytes,
     9000000,
   );
+  assert.equal(
+    rules.mediaFromResponse(headers({ "Content-Type": "video/mp4", "Content-Range": "bytes 0-999999/*", "Content-Length": "1000000" }), 206).sizeBytes,
+    null,
+    "a piece's length is not the file's",
+  );
   assert.equal(rules.mediaFromResponse(headers({ "Content-Type": "video/mp2t", "Content-Length": "40000" }), 200), null);
   assert.equal(rules.mediaFromResponse(headers({ "Content-Type": "text/html" }), 200), null);
   assert.equal(rules.mediaFromResponse(headers({ "Content-Type": "audio/mpeg" }), 404), null);
+});
+
+test("the video button shows the height and size it knows", () => {
+  assert.equal(rules.videoButtonLabel(1080, 5 * 1024 * 1024), "1080p · 5.0 MB");
+  assert.equal(rules.videoButtonLabel(720, null), "720p");
+  assert.equal(rules.videoButtonLabel(undefined, 1536), "1.5 KB");
+  assert.equal(rules.videoButtonLabel(undefined, null), "");
 });
 
 test("file names and sizes", () => {
@@ -147,6 +159,123 @@ test("the video button offers the best quality first, then each lower height onc
   ]);
   assert.deepEqual(rules.videoQualityChoices([]), [{ label: "Best quality", height: undefined, quality: { kind: "best" } }]);
   assert.equal(rules.videoQualityChoices(undefined).length, 1);
+});
+
+test("a player config lists one file per quality", () => {
+  const script = `var config = {
+    low: 'https://media.example/1_360p.mp4/?token=a', low_text: '360p',
+    medium: 'https://media.example/1.mp4/?token=b', medium_text: '480p',
+    high: 'https://media.example/1_720p.mp4/?token=c', high_text: '720p',
+    best: 'https://media.example/1_1080p.mp4/?token=d', best_text: '1080p',
+    poster: 'https://media.example/poster.jpg', poster_text: 'Poster',
+    help: 'https://media.example/help', help_text: 'Help'
+  };`;
+  const files = rules.playerFilesInScripts(["var other = 1;", script]);
+  assert.deepEqual(files.map((file) => file.height), [360, 480, 720, 1080]);
+  assert.equal(files[1].url, "https://media.example/1.mp4/?token=b");
+});
+
+test("only labelled plain addresses count, and unknown heights are null", () => {
+  const script = `low: 'encoded:abc.mp4', low_text: '720p',
+    medium: 'https://media.example/b.mp4', medium_text: 'High',
+    high: 'https://media.example/c.mp4', high_text: '480p',
+    trailer: 'https://media.example/d.mp4'`;
+  assert.deepEqual(rules.playerFilesInScripts([script]), [
+    { height: null, url: "https://media.example/b.mp4" },
+    { height: 480, url: "https://media.example/c.mp4" },
+  ]);
+  assert.deepEqual(rules.playerFilesInScripts(["var config = {};"]), []);
+  assert.deepEqual(rules.playerFilesInScripts([]), []);
+});
+
+test("a repeated height keeps the first file listed", () => {
+  const script = `one: 'https://media.example/a.mp4', one_text: '720p', two: 'https://media.example/b.mp4', two_text: '720p HD'`;
+  const offer = rules.videoOffer(null, rules.playerFilesInScripts([script]));
+  assert.deepEqual(offer.files, [{ height: 720, url: "https://media.example/a.mp4" }]);
+});
+
+test("a taller file is offered while a shorter one plays, though no label has a height", () => {
+  const script = `one: 'https://media.example/7.mp4/?token=a', one_text: 'Low',
+    two: 'https://media.example/7_720p.mp4/?token=b', two_text: 'High'`;
+  const files = rules.playerFilesInScripts([script]);
+  const low = { kind: "file", url: "https://media.example/7.mp4/?token=a&v=1" };
+  const high = { kind: "file", url: "https://media.example/7_720p.mp4/?token=b&v=1" };
+
+  const offer = rules.videoOffer(low, files, 480);
+  assert.deepEqual(offer.heights, [720, 480]);
+  assert.match(rules.sourceForQuality(offer, { kind: "best" }).url, /7_720p\.mp4/);
+  assert.match(rules.sourceForQuality(offer, { kind: "max_height", pixels: 480 }).url, /7\.mp4/);
+
+  assert.deepEqual(rules.videoOffer(high, files, 720).heights, [720], "the other file's height is not known");
+  assert.deepEqual(rules.videoOffer(low, files, undefined), { kind: "file", source: low, heights: [] }, "not loaded yet");
+  const unranked = rules.playerFilesInScripts(["one: 'https://media.example/8.mp4', one_text: 'High'"]);
+  assert.equal(rules.videoOffer(null, unranked), null, "nothing to rank");
+});
+
+test("the size shown is the best file's, and local files are left alone", () => {
+  const page = "https://site.example/watch";
+  const settings = { captureLocalVideos: false };
+  const file = { kind: "file", url: "https://media.example/only.mp4" };
+  const stream = { kind: "stream", url: "https://cdn.example/master.m3u8", heights: [720] };
+  assert.equal(rules.fileToMeasure(null, page, settings), null);
+  assert.equal(rules.fileToMeasure(rules.videoOffer(stream, []), page, settings), null);
+  assert.equal(rules.fileToMeasure(rules.videoOffer(file, []), page, settings).url, file.url);
+  assert.equal(rules.fileToMeasure(rules.videoOffer(null, playerFiles), page, settings).url, playerFiles[0].url);
+  const local = rules.videoOffer(null, [{ height: 720, url: "http://127.0.0.1/a.mp4" }]);
+  assert.equal(rules.fileToMeasure(local, page, settings), null);
+  assert.equal(rules.fileToMeasure(local, page, { captureLocalVideos: true }).url, "http://127.0.0.1/a.mp4");
+  const playingBest = { kind: "file", url: `${playerFiles[0].url}?v=1`, size: 5000000 };
+  assert.equal(rules.fileToMeasure(rules.videoOffer(playingBest, playerFiles), page, settings).size, 5000000, "already known");
+  const playingWorst = { kind: "file", url: `${playerFiles[2].url}?v=1`, size: 1000000 };
+  assert.equal(rules.fileToMeasure(rules.videoOffer(playingWorst, playerFiles), page, settings).size, undefined, "not the best file's");
+});
+
+test("a video's quality is named after its 16:9 height", () => {
+  const cases = [[1280, 720, 720], [1280, 536, 720], [854, 358, 480], [640, 480, 480], [720, 1280, 720], [0, 0, 0]];
+  for (const [width, height, expected] of cases) {
+    assert.equal(rules.nominalHeight(width, height), expected, `${width}x${height}`);
+  }
+  const files = [{ height: null, url: "https://media.example/7.mp4" }, { height: 360, url: "https://media.example/7_360p.mp4" }];
+  const wideFilm = { kind: "file", url: files[0].url };
+  assert.deepEqual(rules.videoOffer(wideFilm, files, rules.nominalHeight(854, 358)).heights, [480, 360]);
+});
+
+const playerFiles = [1080, 720, 360].map((height) => ({ height, url: `https://media.example/files/${height}.mp4/` }));
+
+test("a video playing one of its player's files offers all of them", () => {
+  const playing = { kind: "file", url: "https://media.example/files/360.mp4/?v=123" };
+  const offer = rules.videoOffer(playing, playerFiles);
+  assert.equal(offer.kind, "player-files");
+  assert.deepEqual(offer.heights, [1080, 720, 360]);
+  assert.equal(rules.videoOffer(null, playerFiles).kind, "player-files", "nothing known yet: the player's files");
+});
+
+test("a video playing another file, or a stream, keeps what it plays", () => {
+  const advert = { kind: "file", url: "https://ads.example/clip.mp4" };
+  assert.deepEqual(rules.videoOffer(advert, playerFiles), { kind: "file", source: advert, heights: [] });
+  const stream = { kind: "stream", url: "https://cdn.example/master.m3u8", heights: [720, 480] };
+  assert.deepEqual(rules.videoOffer(stream, playerFiles), { kind: "stream", source: stream, heights: [720, 480] });
+  const plain = { kind: "file", url: "https://media.example/only.mp4" };
+  assert.equal(rules.videoOffer(plain, []).kind, "file", "no player files");
+  assert.equal(rules.videoOffer(null, []), null, "nothing known");
+});
+
+test("a quality from the button picks a player file", () => {
+  const offer = rules.videoOffer(null, playerFiles);
+  const heightFor = (quality) => rules.sourceForQuality(offer, quality).url.match(/(\d+)\.mp4/)[1];
+  assert.equal(heightFor({ kind: "best" }), "1080");
+  assert.equal(heightFor({ kind: "max_height", pixels: 2160 }), "1080");
+  assert.equal(heightFor({ kind: "max_height", pixels: 720 }), "720");
+  assert.equal(heightFor({ kind: "max_height", pixels: 480 }), "360");
+  assert.equal(heightFor({ kind: "max_height", pixels: 240 }), "360", "the shortest when none fits");
+  assert.deepEqual(rules.sourceForQuality(offer, { kind: "best" }), {
+    kind: "file",
+    url: "https://media.example/files/1080.mp4/",
+    fileName: "1080.mp4",
+    size: undefined,
+  }, "a plain file, so no quality goes to the app");
+  const stream = { kind: "stream", url: "https://cdn.example/master.m3u8", heights: [720] };
+  assert.equal(rules.sourceForQuality(rules.videoOffer(stream, []), { kind: "best" }), stream);
 });
 
 test("reads the file name from Content-Disposition", () => {

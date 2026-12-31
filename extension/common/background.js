@@ -832,7 +832,51 @@ async function videoSourceFor(message, sender) {
 }
 
 /**
- * The on-video button's menu: the qualities the video's stream offers.
+ * Runs in the page: the inline scripts that may hold a player config with
+ * one file per quality. `marker` is DownpourRules.PLAYER_CONFIG_MARKER (scripts
+ * injected this way cannot see DownpourRules).
+ */
+function collectPlayerScripts(marker) {
+  return [...document.scripts].filter((script) => !script.src && script.text.includes(marker)).map((script) => script.text);
+}
+
+/**
+ * The files the frame's player lists; empty when none or
+ * when the page cannot be read, as the button then still downloads what
+ * the video plays.
+ */
+async function playerFilesOf(sender) {
+  let results;
+  try {
+    results = await browser.scripting.executeScript({
+      target: { tabId: sender.tab.id, frameIds: [sender.frameId ?? 0] },
+      func: collectPlayerScripts,
+      args: [DownpourRules.PLAYER_CONFIG_MARKER],
+      // The default waits until the page is idle; the button works before that.
+      injectImmediately: true,
+    });
+  } catch (error) {
+    console.warn("could not read the page's player config", error);
+    return [];
+  }
+  const [result] = results ?? [];
+  // Firefox reports a script that threw as the frame's error, not a rejection.
+  if (result?.error) {
+    console.warn("could not read the page's player config", result.error);
+    return [];
+  }
+  return DownpourRules.playerFilesInScripts(result?.result);
+}
+
+/** What the video in the sender's frame offers its button (see DownpourRules.videoOffer). */
+async function videoOfferFor(source, message, sender) {
+  // A stream is offered as it is, so the page need not be read.
+  const files = source?.kind === "stream" ? [] : await playerFilesOf(sender);
+  return DownpourRules.videoOffer(source, files, message.playingHeight);
+}
+
+/**
+ * The on-video button's menu: the qualities the video offers.
  * `detected` says the video's stream or file was seen loading in the
  * sender's frame, so the button can stay on the video without a hover.
  */
@@ -858,7 +902,67 @@ async function videoQualities(message, sender) {
     source = remembered ? withPlaylist(source, remembered) : await readPlaylistAgain(tabId, source, sender.tab.cookieStoreId);
   }
   const detected = DownpourRules.isDetectedInFrame(await mediaForTab(tabId), source, video.frameId);
-  return { type: "qualities", detected, choices: DownpourRules.videoQualityChoices(source?.heights) };
+  const offer = await videoOfferFor(source, message, sender);
+  return { type: "qualities", detected, choices: DownpourRules.videoQualityChoices(offer?.heights) };
+}
+
+const SIZE_REQUEST_TIMEOUT_MS = 5_000;
+const MAX_REQUESTED_SIZES = 200;
+/** Credentials mode and address to a promise of the size, so hovering again asks the server nothing. */
+const requestedSizes = new Map();
+
+/** Background requests carry the default store's cookies, so for private and container tabs they carry none. */
+function credentialsFor(tab) {
+  return DownpourRules.isDefaultCookieStore(tab.cookieStoreId) ? "include" : "omit";
+}
+
+/**
+ * The size the server gives for a video file, or null when it refuses or
+ * does not say. Rejects when the server cannot be reached.
+ */
+async function requestVideoSize(url, credentials) {
+  const response = await fetch(url, {
+    method: "HEAD",
+    credentials,
+    signal: AbortSignal.timeout(SIZE_REQUEST_TIMEOUT_MS),
+  });
+  const headers = [...response.headers].map(([name, value]) => ({ name, value }));
+  return DownpourRules.mediaFromResponse(headers, response.status, response.url)?.sizeBytes ?? null;
+}
+
+/** Asks once per file; only a request that got no answer is made again. */
+function requestVideoSizeOnce(url, credentials) {
+  const key = `${credentials} ${url}`;
+  const requested = requestedSizes.get(key);
+  if (requested) {
+    return requested;
+  }
+  if (requestedSizes.size >= MAX_REQUESTED_SIZES) {
+    const [oldest] = requestedSizes.keys();
+    requestedSizes.delete(oldest);
+  }
+  const size = requestVideoSize(url, credentials).catch((error) => {
+    requestedSizes.delete(key);
+    console.warn("could not ask for the video's size", error?.name);
+    return null; // the button then shows no size
+  });
+  requestedSizes.set(key, size);
+  return size;
+}
+
+/** The size of the file the on-video button downloads (see DownpourRules.fileToMeasure). */
+async function videoSize(message, sender) {
+  const unknown = { type: "video-size", sizeBytes: null };
+  const settings = await loadSettings();
+  if (DownpourRules.isIgnoredLocalVideo(message.src, sender.url, settings)) {
+    return unknown;
+  }
+  const offer = await videoOfferFor(await videoSourceFor(message, sender), message, sender);
+  const file = DownpourRules.fileToMeasure(offer, sender.url, settings);
+  if (!file) {
+    return unknown;
+  }
+  return { type: "video-size", sizeBytes: file.size ?? (await requestVideoSizeOnce(file.url, credentialsFor(sender.tab))) };
 }
 
 /** A stream is named by `title`, a video file by `videoTitle`; the page's title fills in. */
@@ -877,16 +981,18 @@ async function downloadVideo(message, sender) {
   if (!picked.ok) {
     return { type: "error", message: picked.reason };
   }
-  const source = await videoSourceFor(message, sender);
-  if (!source) {
+  const offer = await videoOfferFor(await videoSourceFor(message, sender), message, sender);
+  if (!offer) {
     return { type: "error", message: "No video found yet. Play it for a moment, then try again." };
   }
+  const source = DownpourRules.sourceForQuality(offer, picked.quality);
   const page = await pageOf(sender.tab.id);
   const frameUrl = DownpourRules.frameReferrer(sender.url, page.url);
   return sendDownloads([
     await buildItem(source.url, {
       ...source,
-      // A plain video file has one quality; only streams have a choice.
+      // Streams pass the quality on to the app. For a player's files the
+      // quality already chose the file, so the app gets a plain file.
       quality: source.kind === "stream" ? picked.quality : undefined,
       referrer: source.referrer || frameUrl,
       ...titlesFor(source, DownpourRules.videoTitle(page.title)),
@@ -951,6 +1057,7 @@ const POPUP_REQUESTS = Object.freeze({
 const CONTENT_SCRIPT_REQUESTS = Object.freeze({
   "download-video": downloadVideo,
   "video-qualities": videoQualities,
+  "video-size": videoSize,
 });
 
 /**

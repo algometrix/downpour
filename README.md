@@ -91,7 +91,7 @@
 **🦊 Firefox add-on**
 
 - **Takes over downloads** with their cookies, so sign-in protected files work.
-- **A Download button on videos**, with a quality menu.
+- **A Download button on videos**, with a quality menu and the file size.
 - **A media list** in the toolbar popup.
 - **Right-click menu**: a link, a video, or every link on the page.
 - **Private windows and containers** stay private.
