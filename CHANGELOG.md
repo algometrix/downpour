@@ -4,6 +4,33 @@ All notable changes to Downpour are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.2] - 2026-12-31
+
+### Added
+
+- The Download button on videos and its quality menu show about how large each
+  quality of a stream is, such as `720p · ~450 MB`, when the stream tells its
+  bitrate.
+- The "download again" warning shows the earlier file's size and why the link
+  matched it, and can be turned off for a site. Downloads that are not finished
+  always warn.
+- Settings shows the version of Downpour.
+
+### Changed
+
+- Settings is split into pages (General, Appearance, Folders, Downloads, Video,
+  and Browser) instead of one long list.
+- The light and dark switch moved to the top of the sidebar, and the Settings
+  gear no longer looks like it.
+- Minimizing goes to the taskbar for everyone who had the older default, hiding
+  to the tray, saved. If you chose the tray yourself, choose it again under
+  **Settings > General**.
+
+### Fixed
+
+- Opening Downpour from another virtual desktop shows its window there, not on
+  the desktop where it was minimized or closed to the tray.
+
 ## [1.3.1] - 2026-12-31
 
 ### Added
@@ -113,6 +140,7 @@ a Firefox add-on.
 - A command line tool, `downpour-cli`.
 - 10 color themes, with the Downpour theme as the default.
 
+[1.3.2]: https://github.com/algometrix/downpour/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/algometrix/downpour/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/algometrix/downpour/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/algometrix/downpour/compare/v1.1.0...v1.2.0

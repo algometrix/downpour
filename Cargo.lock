@@ -951,7 +951,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "downpour-app"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "chrono",
  "downpour-build",
@@ -959,6 +959,7 @@ dependencies = [
  "downpour-protocol",
  "eframe",
  "getrandom 0.3.4",
+ "psl",
  "raw-window-handle",
  "rfd",
  "serde",
@@ -976,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-build"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "downpour-protocol",
  "winresource",
@@ -984,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-cli"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "clap",
  "downpour-build",
@@ -1000,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-core"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "aes",
  "cbc",
@@ -1025,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-host"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "directories",
  "downpour-build",
@@ -1039,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-protocol"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "directories",
  "serde",
@@ -1049,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "downpour-setup"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "directories",
  "downpour-build",
@@ -3128,6 +3129,21 @@ dependencies = [
  "tempfile",
  "unarray",
 ]
+
+[[package]]
+name = "psl"
+version = "2.1.284"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1efa97a61df3b3d545f834703de3e5557f9f3669f7795e66c7bbac012a89afe"
+dependencies = [
+ "psl-types",
+]
+
+[[package]]
+name = "psl-types"
+version = "2.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
 name = "pxfm"
