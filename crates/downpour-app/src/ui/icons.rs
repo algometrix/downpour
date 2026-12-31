@@ -104,13 +104,21 @@ impl Icon {
                 line(vec![p(2.0, 7.5), p(14.0, 7.5)]);
             }
             Icon::Gear => {
+                // One toothed outline: a ring with separate lines around it
+                // reads as a sun. Each tooth narrows toward its tip.
+                const TEETH: usize = 6;
+                let corners = [(4.8, -0.36), (6.8, -0.22), (6.8, 0.22), (4.8, 0.36)];
+                let outline = (0..TEETH)
+                    .flat_map(|tooth| {
+                        let middle = (tooth as f32 + 0.5) * TAU / TEETH as f32;
+                        corners.map(|(radius, turn)| {
+                            let angle = middle + turn;
+                            c + vec2(angle.cos(), angle.sin()) * radius * u
+                        })
+                    })
+                    .collect();
+                closed(outline);
                 painter.circle_stroke(c, 2.2 * u, stroke);
-                painter.circle_stroke(c, 4.6 * u, stroke);
-                for tooth in 0..8 {
-                    let angle = tooth as f32 * TAU / 8.0;
-                    let direction = vec2(angle.cos(), angle.sin());
-                    line(vec![c + direction * 4.6 * u, c + direction * 6.6 * u]);
-                }
             }
             Icon::Search => {
                 painter.circle_stroke(p(7.0, 7.0), 4.2 * u, stroke);

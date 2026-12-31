@@ -19,6 +19,7 @@ use downpour_core::{DownloadId, QueueId};
 use eframe::egui;
 
 use super::selection::Pick;
+use super::settings_dialog::SettingsPage;
 use super::{Action, Filter};
 
 const SETTLE: Duration = Duration::from_millis(700);
@@ -27,10 +28,15 @@ const OUTPUT_VAR: &str = "DOWNPOUR_SCREENSHOT";
 /// Where a review copy puts its window: beyond any monitor.
 const REVIEW_WINDOW_POSITION: [f32; 2] = [-20000.0, -20000.0];
 
+/// Whether this run takes screenshots of itself.
+pub fn is_reviewing() -> bool {
+    std::env::var_os(OUTPUT_VAR).is_some()
+}
+
 /// A review copy renders its own frames, so its window stays out of sight and
 /// never takes focus from whoever is using the computer.
 pub fn out_of_sight_when_reviewing(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
-    if std::env::var_os(OUTPUT_VAR).is_none() {
+    if !is_reviewing() {
         return viewport;
     }
     viewport
@@ -205,7 +211,13 @@ fn parse(ctx: &egui::Context, line: &str) -> Option<HookCommand> {
         ["filter", "all"] => HookCommand::Apply(Action::SetFilter(Filter::All)),
         ["filter", "completed"] => HookCommand::Apply(Action::SetFilter(Filter::Completed)),
         ["open", "add-url"] => HookCommand::Apply(Action::OpenAddUrl),
-        ["open", "settings"] => HookCommand::Apply(Action::OpenSettings),
+        ["open", "settings"] => HookCommand::Apply(Action::OpenSettings(SettingsPage::General)),
+        ["open", "settings", name] => {
+            let page = SettingsPage::ALL
+                .into_iter()
+                .find(|page| page.label().eq_ignore_ascii_case(name))?;
+            HookCommand::Apply(Action::OpenSettings(page))
+        }
         ["open", "categories"] => HookCommand::Apply(Action::ManageCategories),
         ["open", "new-queue"] => HookCommand::Apply(Action::NewQueue),
         ["queue", id] => {

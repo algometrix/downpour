@@ -9,6 +9,7 @@
 //! The page alone is not enough: one page can play many videos.
 
 use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use downpour_core::category::CategoryId;
@@ -16,6 +17,7 @@ use downpour_core::{DownloadId, DownloadStatus, DownloadView};
 use url::Url;
 
 use crate::browser_link::BrowserLink;
+use crate::site::Site;
 
 /// A browser link, told apart by whether the user already has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,9 +31,20 @@ pub enum Arrival {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Duplicate {
     pub id: DownloadId,
+    pub url: Url,
     pub file_name: String,
     pub category: CategoryId,
+    pub size: Option<u64>,
     pub standing: Standing,
+    pub likeness: Likeness,
+}
+
+/// Why a link is taken for an earlier download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Likeness {
+    SameAddress,
+    /// The same stream on the same page, with another token in its query.
+    SameStream,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +82,15 @@ impl Unfinished {
 }
 
 impl Duplicate {
+    /// Whether turning the warning off for a site covers this one. An
+    /// unfinished copy always warns: a second one would run next to it.
+    pub fn can_be_silenced(&self) -> bool {
+        match self.standing {
+            Standing::Downloaded { .. } => true,
+            Standing::Unfinished(_) => false,
+        }
+    }
+
     /// Lower is the better match to show: one that is not finished, since
     /// it is the one to act on, then the most recently finished.
     fn preference(&self) -> (bool, Reverse<Option<u64>>) {
@@ -117,11 +139,15 @@ impl Identity {
         }
     }
 
-    fn same_download(&self, other: &Identity) -> bool {
-        if self.is_same_stream_with_new_token(other) {
-            return true;
+    /// `None` when the two are different downloads.
+    fn likeness(&self, other: &Identity) -> Option<Likeness> {
+        if self.address == other.address
+            && (!self.is_on_another_page(other) || self.same_size(other))
+        {
+            return Some(Likeness::SameAddress);
         }
-        self.address == other.address && (!self.is_on_another_page(other) || self.same_size(other))
+        self.is_same_stream_with_new_token(other)
+            .then_some(Likeness::SameStream)
     }
 
     /// The host is not compared: a site may serve each visit from another one.
@@ -143,10 +169,12 @@ impl Identity {
     }
 }
 
-/// Tells each link apart against the current downloads.
+/// Tells each link apart against the current downloads. A link from a site
+/// in `quiet_sites` counts as new where its warning can be silenced.
 pub fn classify(
     links: Vec<BrowserLink>,
     downloads: &[DownloadView],
+    quiet_sites: &BTreeSet<Site>,
     file_exists: impl Fn(&Path) -> bool,
 ) -> Classified {
     let mut kept: Vec<Identity> = Vec::new();
@@ -156,16 +184,20 @@ pub fn classify(
     };
     for link in links {
         let identity = Identity::of_link(&link);
-        if kept.iter().any(|earlier| identity.same_download(earlier)) {
+        if kept
+            .iter()
+            .any(|earlier| identity.likeness(earlier).is_some())
+        {
             classified.repeats += 1;
             continue;
         }
-        classified
-            .arrivals
-            .push(match find_duplicate(&identity, downloads, &file_exists) {
-                Some(duplicate) => Arrival::Known(link, duplicate),
-                None => Arrival::New(link),
-            });
+        let is_quiet = link.site().is_some_and(|site| quiet_sites.contains(&site));
+        let duplicate = find_duplicate(&identity, downloads, &file_exists)
+            .filter(|duplicate| !(is_quiet && duplicate.can_be_silenced()));
+        classified.arrivals.push(match duplicate {
+            Some(duplicate) => Arrival::Known(link, duplicate),
+            None => Arrival::New(link),
+        });
         kept.push(identity);
     }
     classified
@@ -180,8 +212,8 @@ fn find_duplicate(
 ) -> Option<Duplicate> {
     downloads
         .iter()
-        .filter(|download| identity.same_download(&Identity::of_download(download)))
         .filter_map(|download| {
+            let likeness = identity.likeness(&Identity::of_download(download))?;
             let standing = match (Unfinished::of(&download.status), &download.target) {
                 (Some(unfinished), _) => Standing::Unfinished(unfinished),
                 (None, Some(file)) if file_exists(file) => Standing::Downloaded {
@@ -192,9 +224,12 @@ fn find_duplicate(
             };
             Some(Duplicate {
                 id: download.id,
+                url: download.url.clone(),
                 file_name: download.file_name.clone(),
                 category: download.category,
+                size: download.size,
                 standing,
+                likeness,
             })
         })
         .min_by_key(Duplicate::preference)
@@ -287,6 +322,7 @@ mod tests {
     }
 
     const EVERY_FILE_EXISTS: fn(&Path) -> bool = |_| true;
+    static NO_QUIET_SITES: BTreeSet<Site> = BTreeSet::new();
 
     #[test]
     fn the_same_address_is_a_duplicate_whatever_its_fragment() {
@@ -298,6 +334,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found.id, DownloadId(1));
+        assert_eq!(found.likeness, Likeness::SameAddress);
         assert!(matches!(found.standing, Standing::Downloaded { .. }));
         assert_eq!(
             duplicate_of(
@@ -362,6 +399,27 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_site_warns_only_about_unfinished_downloads() {
+        let address = "https://cdn.example/a.zip";
+        let page = "https://www.site.example/watch";
+        let quiet = BTreeSet::from([Site::of_host("site.example").unwrap()]);
+        let is_new = |download: DownloadView, page: &str| {
+            let arrivals = classify(
+                vec![link_on_page(address, page)],
+                &[download],
+                &quiet,
+                EVERY_FILE_EXISTS,
+            )
+            .arrivals;
+            matches!(arrivals.as_slice(), [Arrival::New(_)])
+        };
+        assert!(is_new(finished(1, address, Some(5)), page));
+        assert!(!is_new(view(1, address, DownloadStatus::Paused), page));
+        let elsewhere = "https://other.example/watch";
+        assert!(!is_new(finished(1, address, Some(5)), elsewhere));
+    }
+
+    #[test]
     fn a_finished_download_whose_file_is_gone_is_not_a_duplicate() {
         let downloads = [finished(1, "https://cdn.example/a.zip", Some(5))];
         assert_eq!(
@@ -402,6 +460,7 @@ mod tests {
         let stream = link_on_page("https://cdn.example/v/master.m3u8?token=new", page);
         let found = duplicate_of(&stream, &downloads, EVERY_FILE_EXISTS).unwrap();
         assert_eq!(found.id, DownloadId(1));
+        assert_eq!(found.likeness, Likeness::SameStream);
         // A file from the same page is not the same file.
         let file = link_on_page("https://cdn.example/other.zip", page);
         assert_eq!(duplicate_of(&file, &downloads, EVERY_FILE_EXISTS), None);
@@ -420,6 +479,7 @@ mod tests {
         let classified = classify(
             vec![link_on_page(first, page), link_on_page(second, page)],
             &[],
+            &NO_QUIET_SITES,
             EVERY_FILE_EXISTS,
         );
         assert_eq!(classified.repeats, 0);
@@ -435,6 +495,7 @@ mod tests {
                 link("https://cdn.example/a.zip"),
             ],
             &downloads,
+            &NO_QUIET_SITES,
             EVERY_FILE_EXISTS,
         )
         .arrivals;
@@ -450,9 +511,11 @@ mod tests {
                 }
             )
         ));
-        assert!(classify(Vec::new(), &downloads, EVERY_FILE_EXISTS)
-            .arrivals
-            .is_empty());
+        assert!(
+            classify(Vec::new(), &downloads, &NO_QUIET_SITES, EVERY_FILE_EXISTS)
+                .arrivals
+                .is_empty()
+        );
     }
 
     #[test]
@@ -464,6 +527,7 @@ mod tests {
                 link("https://cdn.example/b.zip"),
             ],
             &[],
+            &NO_QUIET_SITES,
             EVERY_FILE_EXISTS,
         );
         assert_eq!(classified.repeats, 1);
@@ -483,6 +547,7 @@ mod tests {
                 link_on_page(address, "https://site.example/files/second"),
             ],
             &[],
+            &NO_QUIET_SITES,
             EVERY_FILE_EXISTS,
         );
         assert_eq!(classified.repeats, 0);
@@ -498,6 +563,7 @@ mod tests {
                 link_on_page("https://cdn.example/v/master.m3u8?token=b", page),
             ],
             &[],
+            &NO_QUIET_SITES,
             EVERY_FILE_EXISTS,
         );
         assert_eq!(classified.repeats, 1);

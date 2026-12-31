@@ -13,6 +13,8 @@ mod power;
 pub mod sign_in;
 mod taskbar;
 mod title_bar;
+#[cfg(windows)]
+pub mod virtual_desktop;
 mod window_messages;
 
 use std::sync::{Arc, Mutex};

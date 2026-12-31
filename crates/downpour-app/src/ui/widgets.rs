@@ -775,10 +775,11 @@ pub fn text_field(
     width: f32,
 ) -> Response {
     let frame = field_frame().inner_margin(egui::Margin::symmetric(12, 8));
+    let around_text = frame.total_margin().sum().x;
     frame
         .show(ui, |ui| {
             // A hidden or tiny window can leave less room than the padding.
-            ui.set_width((width - 24.0).max(0.0));
+            ui.set_width((width - around_text).max(0.0));
             ui.horizontal(|ui| {
                 if let Some(icon) = icon {
                     let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -917,13 +918,28 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, selected: &mut T, choices: &[
     }
 }
 
-/// A setting that is on or off: title and detail on the left, a switch on
-/// the right. The whole row toggles it.
-pub fn toggle_row(ui: &mut Ui, on: &mut bool, title: &str, detail: &str) {
-    let switch_width = 36.0;
-    let text_width = ui.available_width() - switch_width - 16.0;
-    let title_galley = galley(ui, title, theme::semibold(13.5), theme::ink());
-    let detail_galley = (!detail.is_empty()).then(|| {
+pub const SWITCH_SIZE: egui::Vec2 = vec2(36.0, 20.0);
+/// Space between a setting's text and its control.
+const SETTING_CONTROL_GAP: f32 = 16.0;
+
+/// A painted row: its text on the left, and the place for its control.
+struct TitledRow {
+    control: Rect,
+    response: Response,
+}
+
+/// Title and detail on the left, both centered on a control of
+/// `control_size` at the right end. `sense` is what the row itself reacts to.
+fn titled_row(
+    ui: &mut Ui,
+    title: &str,
+    detail: &str,
+    control_size: egui::Vec2,
+    sense: Sense,
+) -> TitledRow {
+    let text_width = (ui.available_width() - control_size.x - SETTING_CONTROL_GAP).max(0.0);
+    let title = galley(ui, title, theme::semibold(13.5), theme::ink());
+    let detail = (!detail.is_empty()).then(|| {
         let job = LayoutJob::simple(
             detail.to_owned(),
             theme::regular(12.5),
@@ -932,28 +948,57 @@ pub fn toggle_row(ui: &mut Ui, on: &mut bool, title: &str, detail: &str) {
         );
         ui.fonts(|fonts| fonts.layout_job(job))
     });
-    let title_height = title_galley.size().y;
-    let text_height = title_height + detail_galley.as_ref().map_or(0.0, |d| d.size().y + 2.0);
+    let title_height = title.size().y;
+    let text_height = title_height + detail.as_ref().map_or(0.0, |detail| detail.size().y + 2.0);
     let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), text_height.max(24.0)),
-        Sense::click(),
+        vec2(ui.available_width(), text_height.max(control_size.y)),
+        sense,
     );
+    let text_top = pos2(rect.left(), rect.center().y - text_height / 2.0);
+    let painter = ui.painter();
+    painter.galley(text_top, title, theme::ink());
+    if let Some(detail) = detail {
+        let below_title = text_top + vec2(0.0, title_height + 2.0);
+        painter.galley(below_title, detail, theme::ink_soft());
+    }
+    let control = Rect::from_center_size(
+        pos2(rect.right() - control_size.x / 2.0, rect.center().y),
+        control_size,
+    );
+    TitledRow { control, response }
+}
+
+/// A setting with a control of its own, `control_width` wide, at the right
+/// end of the row.
+pub fn setting_row(
+    ui: &mut Ui,
+    title: &str,
+    detail: &str,
+    control_width: f32,
+    add_control: impl FnOnce(&mut Ui),
+) {
+    let row = titled_row(
+        ui,
+        title,
+        detail,
+        vec2(control_width, FIELD_HEIGHT),
+        Sense::hover(),
+    );
+    // A child, not a scope: the row already took its space, and a scope would
+    // move the next row up to the end of the control.
+    add_control(&mut ui.new_child(egui::UiBuilder::new().max_rect(row.control)));
+}
+
+/// A setting that is on or off: title and detail on the left, a switch on
+/// the right. The whole row toggles it.
+pub fn toggle_row(ui: &mut Ui, on: &mut bool, title: &str, detail: &str) {
+    let row = titled_row(ui, title, detail, SWITCH_SIZE, Sense::click());
+    let response = row.response;
     if response.clicked() {
         *on = !*on;
     }
+    let switch = row.control;
     let painter = ui.painter();
-    painter.galley(rect.left_top(), title_galley, theme::ink());
-    if let Some(detail) = detail_galley {
-        painter.galley(
-            rect.left_top() + vec2(0.0, title_height + 2.0),
-            detail,
-            theme::ink_soft(),
-        );
-    }
-    let switch = Rect::from_center_size(
-        pos2(rect.right() - switch_width / 2.0, rect.center().y),
-        vec2(switch_width, 20.0),
-    );
     let progress = ui.ctx().animate_bool(response.id, *on);
     paint_switch(painter, switch, progress, SwitchInk::on_page());
     response.on_hover_cursor(CursorIcon::PointingHand);
@@ -1016,6 +1061,23 @@ pub fn dropdown(
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+const STEPPER_VALUE_WIDTH: f32 = 84.0;
+const STEPPER_GAP: f32 = 6.0;
+
+/// How wide a [`stepper`] with this `unit` is.
+pub fn stepper_width(ui: &Ui, unit: &str) -> f32 {
+    let buttons_and_value = 2.0 * (FIELD_HEIGHT + STEPPER_GAP) + STEPPER_VALUE_WIDTH;
+    if unit.is_empty() {
+        return buttons_and_value;
+    }
+    let unit = galley(ui, unit, stepper_unit_font(), theme::ink_soft());
+    buttons_and_value + STEPPER_GAP + unit.size().x.ceil()
+}
+
+fn stepper_unit_font() -> FontId {
+    theme::regular(13.0)
+}
+
 /// A whole number with − and + buttons around it; the value can also be
 /// dragged or typed.
 pub fn stepper(
@@ -1026,7 +1088,7 @@ pub fn stepper(
     unit: &str,
 ) {
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = STEPPER_GAP;
         let at_min = *value <= *range.start();
         let at_max = *value >= *range.end();
         let room = |at_limit: bool| {
@@ -1052,7 +1114,7 @@ pub fn stepper(
             }
             widgets.inactive.bg_stroke = control.stroke();
             ui.add_sized(
-                vec2(84.0, FIELD_HEIGHT),
+                vec2(STEPPER_VALUE_WIDTH, FIELD_HEIGHT),
                 egui::DragValue::new(value)
                     .range(range.clone())
                     .speed(f64::from(step) / 4.0),
@@ -1062,7 +1124,11 @@ pub fn stepper(
             *value = value.saturating_add(step).min(*range.end());
         }
         if !unit.is_empty() {
-            ui.label(egui::RichText::new(unit).color(theme::ink_soft()));
+            ui.label(
+                egui::RichText::new(unit)
+                    .font(stepper_unit_font())
+                    .color(theme::ink_soft()),
+            );
         }
     });
 }

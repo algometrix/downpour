@@ -3,10 +3,11 @@ use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, Layout, Rect,
 
 use super::icons::{brand_mark, Icon};
 use super::list::DraggedDownloads;
+use super::settings_dialog::SettingsPage;
 use super::theme::{ControlShape, NavInk};
 use super::widgets::{
     elided, icon_button_at, nav_item, section_label, section_label_with_action, toggle_switch_at,
-    trailing_icon_box, NavEntry, ICON_BUTTON_MARGIN, NAV_ITEM_HEIGHT, SIDEBAR_INSET,
+    trailing_icon_box, NavEntry, ICON_BUTTON_MARGIN, NAV_ITEM_HEIGHT, SIDEBAR_INSET, SWITCH_SIZE,
 };
 use super::{format, hotkeys, theme, Action, Catalog, Filter, Page};
 use crate::app_settings::{AppSettings, Appearance, NewDownloadMode};
@@ -23,7 +24,6 @@ const SPEED_BADGE_SIZE: f32 = 32.0;
 /// Corners of the speed card and speed badge on rounded forms.
 const SPEED_CARD_RADIUS: u8 = 14;
 const SPEED_BADGE_RADIUS: u8 = 9;
-const SWITCH_SIZE: egui::Vec2 = vec2(36.0, 20.0);
 const THEME_TOGGLE_SIZE: f32 = 32.0;
 
 pub struct SidebarState<'a> {
@@ -35,7 +35,10 @@ pub struct SidebarState<'a> {
 }
 
 pub fn show(ui: &mut Ui, state: SidebarState<'_>, actions: &mut Vec<Action>) {
-    brand(ui);
+    let top = ui.max_rect();
+    let brand = ui.scope(brand).response.rect;
+    let brand_row = Rect::from_x_y_ranges(top.x_range(), brand.y_range());
+    theme_toggle(ui, brand_row, actions);
     ui.add_space(18.0);
 
     // The footer stays pinned to the bottom; the navigation scrolls above it
@@ -366,30 +369,30 @@ fn speed_card(
         .on_hover_text("Change the speed limit")
         .clicked()
     {
-        actions.push(Action::OpenSettings);
+        actions.push(Action::OpenSettings(SettingsPage::Downloads));
     }
 }
 
-/// Settings, with a light/dark switch beside it, in a row of exactly
-/// `NAV_ITEM_HEIGHT` so its hover box keeps the footer gap above it.
+/// Exactly `NAV_ITEM_HEIGHT` tall, so its hover box keeps the footer gap
+/// above it.
 fn settings_row(ui: &mut Ui, actions: &mut Vec<Action>) {
     let ink = theme::sidebar_ink();
-    let (row, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), NAV_ITEM_HEIGHT), Sense::hover());
-    let toggle = trailing_icon_box(row, THEME_TOGGLE_SIZE, ICON_BUTTON_MARGIN);
-    let settings = Rect::from_min_max(row.min, pos2(toggle.left() - 6.0, row.bottom()));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(settings), |ui| {
-        let entry = NavEntry {
-            icon: Icon::Gear,
-            icon_color: ink.ink_soft,
-            label: "Settings",
-            count: None,
-            selected: false,
-        };
-        if nav_item(ui, &ink, entry).clicked() {
-            actions.push(Action::OpenSettings);
-        }
-    });
+    let entry = NavEntry {
+        icon: Icon::Gear,
+        icon_color: ink.ink_soft,
+        label: "Settings",
+        count: None,
+        selected: false,
+    };
+    if nav_item(ui, &ink, entry).clicked() {
+        actions.push(Action::OpenSettings(SettingsPage::General));
+    }
+}
+
+/// The light/dark switch at the right end of the brand row, far from
+/// Settings at the bottom, which its sun is easily mistaken for.
+fn theme_toggle(ui: &mut Ui, brand: Rect, actions: &mut Vec<Action>) {
+    let toggle = trailing_icon_box(brand, THEME_TOGGLE_SIZE, ICON_BUTTON_MARGIN);
     let (icon, tooltip, next) = match theme::mode() {
         theme::Mode::Light => (Icon::Moon, "Switch to dark mode", Appearance::Dark),
         theme::Mode::Dark => (Icon::Sun, "Switch to light mode", Appearance::Light),
@@ -401,7 +404,7 @@ fn settings_row(ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.id().with("theme-toggle"),
         icon,
         &tooltip,
-        ink.icon_button,
+        theme::sidebar_ink().icon_button,
     )
     .clicked()
     {

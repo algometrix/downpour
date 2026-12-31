@@ -10,7 +10,7 @@ use eframe::egui::{self, vec2, Ui};
 use url::Url;
 
 use super::dialogs::{
-    chosen_folder, folder_picker, footer, hint, queue_picker, shortcut_pressed, title, Shortcut,
+    folder_picker, footer, hint, queue_picker, shortcut_pressed, title, typed_path, Shortcut,
 };
 use super::icons::Icon;
 use super::widgets::{button, field_frame, pill, pill_width, ButtonKind};
@@ -245,7 +245,7 @@ fn checked(
     let requests = |start: StartMode| -> Vec<NewDownload> {
         rows.iter()
             .filter(|row| row.selected)
-            .map(|row| request_for(&row.link, chosen_folder(&form.folder), form.queue, start))
+            .map(|row| request_for(&row.link, typed_path(&form.folder), form.queue, start))
             .collect()
     };
     footer(ui, |ui| {

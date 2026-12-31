@@ -8,16 +8,17 @@
 //! main window back. A link the user already has always waits for their
 //! answer, even with auto-start on.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use downpour_core::{DownloadId, DownloadManager, ManagerError};
 use eframe::egui;
 
-use crate::app_settings::NewDownloadMode;
+use crate::app_settings::{AppSettings, NewDownloadMode};
 use crate::browser_link::{self, BrowserLink};
 use crate::duplicates::{self, Arrival};
+use crate::site::Site;
 
 pub enum IncomingRequest {
     Show,
@@ -57,7 +58,7 @@ impl Delivery {
 }
 
 /// Adds a browser link the way the file-info dialog would with its
-/// defaults untouched; for auto-start, and for "Download again" there.
+/// defaults untouched; for auto-start, and for "Download anyway" there.
 pub fn add_browser_link(
     manager: &DownloadManager,
     link: BrowserLink,
@@ -83,15 +84,18 @@ pub struct Inbox {
     manager: DownloadManager,
     queue: Mutex<VecDeque<Delivery>>,
     handling: Mutex<BrowserHandling>,
+    /// See `AppSettings::quiet_sites`.
+    quiet_sites: Mutex<BTreeSet<Site>>,
     repaint: OnceLock<egui::Context>,
 }
 
 impl Inbox {
-    pub fn new(manager: DownloadManager, mode: NewDownloadMode) -> Self {
+    pub fn new(manager: DownloadManager, settings: &AppSettings) -> Self {
         Self {
             manager,
             queue: Mutex::default(),
-            handling: Mutex::new(handling_for(mode)),
+            handling: Mutex::new(handling_for(settings.new_downloads)),
+            quiet_sites: Mutex::new(settings.quiet_sites.clone()),
             repaint: OnceLock::new(),
         }
     }
@@ -106,13 +110,26 @@ impl Inbox {
         *self.handling.lock().unwrap_or_else(|p| p.into_inner()) = handling;
     }
 
+    pub fn set_quiet_sites(&self, sites: BTreeSet<Site>) {
+        *self.quiet_sites.lock().unwrap_or_else(|p| p.into_inner()) = sites;
+    }
+
     pub fn push(&self, request: IncomingRequest) {
         let delivery = match request {
             IncomingRequest::Show => Delivery::Show,
             IncomingRequest::Quit => Delivery::Quit,
             IncomingRequest::Downloads(links) => {
-                let classified =
-                    duplicates::classify(links, &self.manager.snapshot(), Path::exists);
+                let quiet_sites = self
+                    .quiet_sites
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let classified = duplicates::classify(
+                    links,
+                    &self.manager.snapshot(),
+                    &quiet_sites,
+                    Path::exists,
+                );
                 if classified.repeats > 0 {
                     tracing::info!(
                         repeats = classified.repeats,

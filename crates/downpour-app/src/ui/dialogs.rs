@@ -1,10 +1,8 @@
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use downpour_core::category::parse_extensions;
 use downpour_core::queue::QUEUE_LIMIT_RANGE;
-use downpour_core::settings::CONNECTION_RANGE;
 use downpour_core::stream::mux::locate_ffmpeg;
 use downpour_core::stream::{StreamError, StreamFormat, StreamOffer, VideoQuality};
 use downpour_core::{
@@ -17,21 +15,19 @@ use url::Url;
 
 use super::icons::Icon;
 use super::link_grabber::{self, LinkGrabberCommand, LinkGrabberForm};
+use super::settings_dialog::{self, SettingsForm};
 use super::widgets::{
-    button, button_width, choice_list, dropdown, field_frame, field_label, file_tile, galley,
-    nav_item, segmented, stepper, text_field, toggle_row, ButtonKind, Choice, NavEntry,
+    button, button_width, dropdown, field_frame, field_label, file_tile, galley, nav_item,
+    text_field, toggle_row, ButtonKind, NavEntry,
 };
 use super::{format, hotkeys, theme};
-use crate::app_settings::{
-    AppSettings, Appearance, CloseAction, ColorTheme, DownloadNotifications, MinimizeAction,
-    NewDownloadMode, SignInStart, SleepWhileDownloading,
-};
+use crate::app_settings::{AppSettings, ColorTheme};
 use crate::browser_link::{default_folder, BrowserLink};
-use crate::duplicates::{Duplicate, Standing, Unfinished};
+use crate::duplicates::{Duplicate, Likeness, Standing, Unfinished};
+use crate::site::Site;
 
 const DIALOG_WIDTH: f32 = 480.0;
 const WIDE_DIALOG_WIDTH: f32 = 660.0;
-const DEFAULT_SPEED_LIMIT_KIB: u32 = 1024;
 const CATEGORY_LIST_WIDTH: f32 = 180.0;
 
 pub enum Dialog {
@@ -61,7 +57,11 @@ pub enum DialogCommand {
     /// The browser's link was not meant as a refresh: offer it as a new download.
     AddInstead(BrowserLink),
     /// The user wants a link they already have once more.
-    DownloadAgain(BrowserLink),
+    DownloadAgain {
+        link: BrowserLink,
+        /// Stop warning about files already downloaded from this site.
+        quiet_site: Option<Site>,
+    },
     OpenFile(PathBuf),
     /// Select the earlier download in the list and show the window.
     ShowExisting(DownloadId),
@@ -239,14 +239,20 @@ pub struct DuplicateForm {
     duplicate: Duplicate,
     /// The earlier download's category look, for its tile.
     look: CategoryLook,
+    /// The site the user can turn this warning off for.
+    site: Option<Site>,
+    turn_off_for_site: bool,
 }
 
 impl DuplicateForm {
     pub fn new(link: BrowserLink, duplicate: Duplicate, look: CategoryLook) -> Self {
+        let site = link.site().filter(|_| duplicate.can_be_silenced());
         Self {
             link,
             duplicate,
             look,
+            site,
+            turn_off_for_site: false,
         }
     }
 }
@@ -338,109 +344,6 @@ impl RenameFileForm {
     }
 }
 
-pub struct SettingsForm {
-    base: AppSettings,
-    download_dir: String,
-    temp_dir: String,
-    organize_by_category: bool,
-    connections: u8,
-    limit_speed: bool,
-    limit_kib: u32,
-    new_downloads: NewDownloadMode,
-    appearance: Appearance,
-    color_theme: ColorTheme,
-    on_close: CloseAction,
-    on_minimize: MinimizeAction,
-    start_with_windows: bool,
-    notify: bool,
-    keep_awake: bool,
-    video_quality: VideoQuality,
-    ffmpeg_path: String,
-    pub integration_result: Option<Result<String, String>>,
-}
-
-impl SettingsForm {
-    pub fn appearance(&self) -> Appearance {
-        self.appearance
-    }
-
-    pub fn color_theme(&self) -> ColorTheme {
-        self.color_theme
-    }
-
-    pub fn new(settings: &AppSettings) -> Self {
-        let engine = &settings.engine;
-        Self {
-            base: settings.clone(),
-            download_dir: engine.download_dir.display().to_string(),
-            temp_dir: engine
-                .temp_dir
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default(),
-            organize_by_category: engine.organize_by_category,
-            connections: engine.connections_per_download,
-            limit_speed: engine.speed_limit_kib_per_second.is_some(),
-            limit_kib: engine
-                .speed_limit_kib_per_second
-                .map_or(DEFAULT_SPEED_LIMIT_KIB, NonZeroU32::get),
-            new_downloads: settings.new_downloads,
-            appearance: settings.appearance,
-            color_theme: settings.color_theme,
-            on_close: settings.on_close,
-            on_minimize: settings.on_minimize,
-            start_with_windows: settings.sign_in_start == SignInStart::StartInTray,
-            notify: settings.notifications == DownloadNotifications::Show,
-            keep_awake: settings.sleep == SleepWhileDownloading::KeepAwake,
-            video_quality: engine.video_quality,
-            ffmpeg_path: engine
-                .ffmpeg_path
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default(),
-            integration_result: None,
-        }
-    }
-
-    fn to_settings(&self) -> AppSettings {
-        let mut settings = self.base.clone();
-        if let Some(folder) = chosen_folder(&self.download_dir) {
-            settings.engine.download_dir = folder;
-        }
-        settings.engine.temp_dir = chosen_folder(&self.temp_dir);
-        settings.engine.organize_by_category = self.organize_by_category;
-        settings.engine.connections_per_download = self.connections;
-        settings.engine.speed_limit_kib_per_second = if self.limit_speed {
-            NonZeroU32::new(self.limit_kib)
-        } else {
-            None
-        };
-        settings.engine.video_quality = self.video_quality;
-        settings.engine.ffmpeg_path = chosen_folder(&self.ffmpeg_path);
-        settings.new_downloads = self.new_downloads;
-        settings.appearance = self.appearance;
-        settings.color_theme = self.color_theme;
-        settings.on_close = self.on_close;
-        settings.on_minimize = self.on_minimize;
-        settings.sign_in_start = if self.start_with_windows {
-            SignInStart::StartInTray
-        } else {
-            SignInStart::Manual
-        };
-        settings.notifications = if self.notify {
-            DownloadNotifications::Show
-        } else {
-            DownloadNotifications::Off
-        };
-        settings.sleep = if self.keep_awake {
-            SleepWhileDownloading::KeepAwake
-        } else {
-            SleepWhileDownloading::Allow
-        };
-        settings
-    }
-}
-
 pub struct CategoriesForm {
     categories: Categories,
     download_dir: PathBuf,
@@ -497,7 +400,7 @@ impl CategoriesForm {
             id: self.selected,
             name: self.editor.name.clone(),
             extensions,
-            folder: chosen_folder(&self.editor.folder),
+            folder: typed_path(&self.editor.folder),
             look: self.editor.look,
         };
         self.categories
@@ -574,9 +477,8 @@ impl Dialog {
 
     fn width(&self) -> f32 {
         match self {
-            Dialog::Categories(_) | Dialog::LinkGrabber(_) | Dialog::Settings(_) => {
-                WIDE_DIALOG_WIDTH
-            }
+            Dialog::Settings(_) => settings_dialog::WIDTH,
+            Dialog::Categories(_) | Dialog::LinkGrabber(_) => WIDE_DIALOG_WIDTH,
             _ => DIALOG_WIDTH,
         }
     }
@@ -599,6 +501,11 @@ pub fn show(
     default_folder: &str,
     queues: &[Queue],
 ) -> Option<DialogCommand> {
+    // A window of its own would appear on the screen and miss the capture.
+    #[cfg(debug_assertions)]
+    if super::screenshot::is_reviewing() {
+        return show_over_main_window(ctx, dialog, default_folder, queues);
+    }
     match dialog.presentation() {
         Presentation::OverMainWindow => show_over_main_window(ctx, dialog, default_folder, queues),
         Presentation::OwnWindow => show_in_own_window(ctx, dialog, default_folder, queues),
@@ -749,7 +656,7 @@ fn swatch_min_width(ui: &Ui) -> f32 {
 /// One card per color theme, drawn as a tiny window in that theme's own
 /// colors (in the current light or dark) and its own form: corners,
 /// button shape, depth, and sidebar.
-fn theme_picker(ui: &mut Ui, selected: &mut ColorTheme) {
+pub(super) fn theme_picker(ui: &mut Ui, selected: &mut ColorTheme) {
     let grid = swatch_grid(
         ui.available_width(),
         swatch_min_width(ui),
@@ -1010,7 +917,7 @@ const FILE_CARD: InsetCard = InsetCard {
     tighter_by: 2,
     margin: 14,
 };
-const SETTINGS_CARD: InsetCard = InsetCard {
+pub(super) const SETTINGS_CARD: InsetCard = InsetCard {
     tighter_by: 4,
     margin: 16,
 };
@@ -1058,23 +965,21 @@ fn body(
     default_folder: &str,
     queues: &[Queue],
 ) -> Option<DialogCommand> {
-    {
-        match dialog {
-            Dialog::AddUrl(form) => add_url(ui, form, default_folder, queues),
-            Dialog::Browser(form) => browser(ui, form, queues),
-            Dialog::Refresh(form) => refresh(ui, form),
-            Dialog::Duplicate(form) => duplicate(ui, form),
-            Dialog::Remove(form) => remove(ui, form),
-            Dialog::Settings(form) => settings(ui, form),
-            Dialog::Categories(form) => categories(ui, form),
-            Dialog::Queue(form) => queue(ui, form),
-            Dialog::RenameFile(form) => rename_file(ui, form),
-            Dialog::LinkGrabber(form) => {
-                link_grabber::show(ui, form, queues).map(|command| match command {
-                    LinkGrabberCommand::Close => DialogCommand::Close,
-                    LinkGrabberCommand::Add(requests) => DialogCommand::AddMany(requests),
-                })
-            }
+    match dialog {
+        Dialog::AddUrl(form) => add_url(ui, form, default_folder, queues),
+        Dialog::Browser(form) => browser(ui, form, queues),
+        Dialog::Refresh(form) => refresh(ui, form),
+        Dialog::Duplicate(form) => duplicate(ui, form),
+        Dialog::Remove(form) => remove(ui, form),
+        Dialog::Settings(form) => settings_dialog::show(ui, form),
+        Dialog::Categories(form) => categories(ui, form),
+        Dialog::Queue(form) => queue(ui, form),
+        Dialog::RenameFile(form) => rename_file(ui, form),
+        Dialog::LinkGrabber(form) => {
+            link_grabber::show(ui, form, queues).map(|command| match command {
+                LinkGrabberCommand::Close => DialogCommand::Close,
+                LinkGrabberCommand::Add(requests) => DialogCommand::AddMany(requests),
+            })
         }
     }
 }
@@ -1121,24 +1026,43 @@ fn error_text(ui: &mut Ui, error: &Option<String>) {
     }
 }
 
-/// Folder field with a Browse button; the field gets the space the button leaves.
+/// Folder field with a Browse button.
 pub(super) fn folder_picker(ui: &mut Ui, label: &str, folder: &mut String, placeholder: &str) {
+    path_picker(ui, label, folder, placeholder, || {
+        rfd::FileDialog::new().pick_folder()
+    });
+}
+
+/// Path field with a button that opens `browse`; the field gets the space
+/// the button leaves. Returns whether the path changed.
+pub(super) fn path_picker(
+    ui: &mut Ui,
+    label: &str,
+    path: &mut String,
+    placeholder: &str,
+    browse: impl FnOnce() -> Option<PathBuf>,
+) -> bool {
     field_label(ui, label);
     ui.horizontal(|ui| {
         let browse_width = button_width(ui, Some(Icon::Folder), "Browse");
         let field_width = ui.available_width() - browse_width - ui.spacing().item_spacing.x;
-        text_field(ui, folder, placeholder, None, field_width);
-        if button(ui, ButtonKind::Secondary, Some(Icon::Folder), "Browse").clicked() {
-            if let Some(picked) = rfd::FileDialog::new().pick_folder() {
-                *folder = picked.display().to_string();
-            }
+        let typed = text_field(ui, path, placeholder, None, field_width).changed();
+        if !button(ui, ButtonKind::Secondary, Some(Icon::Folder), "Browse").clicked() {
+            return typed;
         }
-    });
+        let Some(picked) = browse() else {
+            return typed;
+        };
+        *path = picked.display().to_string();
+        true
+    })
+    .inner
 }
 
-pub(super) fn chosen_folder(folder: &str) -> Option<PathBuf> {
-    let folder = folder.trim();
-    (!folder.is_empty()).then(|| downpour_core::paths::native(Path::new(folder)))
+/// The path in a field, or `None` when the field is empty.
+pub(super) fn typed_path(text: &str) -> Option<PathBuf> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| downpour_core::paths::native(Path::new(text)))
 }
 
 pub(super) fn queue_picker(ui: &mut Ui, id: &str, selected: &mut QueueId, queues: &[Queue]) {
@@ -1238,7 +1162,7 @@ fn add_url(
                 ..NewDownload::from_user(
                     url,
                     Some(&form.file_name),
-                    chosen_folder(&form.folder),
+                    typed_path(&form.folder),
                     start,
                 )
             };
@@ -1530,7 +1454,7 @@ fn browser_request(form: &BrowserForm, start: StartMode) -> NewDownload {
     // engine once the name is known; see `request_without_asking`.
     let folder = match (form.folder_source, &file_name) {
         (FolderSource::Category, None) => None,
-        _ => chosen_folder(&form.folder),
+        _ => typed_path(&form.folder),
     };
     NewDownload {
         url: form.link.url().clone(),
@@ -1599,6 +1523,15 @@ fn refresh(ui: &mut Ui, form: &mut RefreshForm) -> Option<DialogCommand> {
     command
 }
 
+/// "1.2 GB · cdn.example"; the size only when known.
+fn size_and_host(size: Option<u64>, url: &Url) -> String {
+    let host = url.host_str().unwrap_or("unknown host");
+    match size {
+        Some(size) => format!("{} · {host}", format::bytes(size)),
+        None => host.to_owned(),
+    }
+}
+
 fn duplicate(ui: &mut Ui, form: &mut DuplicateForm) -> Option<DialogCommand> {
     let (heading, detail) = match &form.duplicate.standing {
         Standing::Downloaded {
@@ -1627,25 +1560,40 @@ fn duplicate(ui: &mut Ui, form: &mut DuplicateForm) -> Option<DialogCommand> {
         badge: format::extension_badge(&form.duplicate.file_name),
         look: form.look,
         name: &form.duplicate.file_name,
-        detail: form
-            .link
-            .url()
-            .host_str()
-            .unwrap_or("unknown host")
-            .to_owned(),
+        detail: size_and_host(form.duplicate.size, &form.duplicate.url),
     };
     file_card(ui, summary, |_| {});
+    ui.add_space(10.0);
+    hint(
+        ui,
+        match form.duplicate.likeness {
+            Likeness::SameAddress => "The new link has the same address as this file.",
+            Likeness::SameStream => "The new link is the same video stream from the same page.",
+        },
+    );
+    if let Some(site) = &form.site {
+        ui.add_space(12.0);
+        toggle_row(
+            ui,
+            &mut form.turn_off_for_site,
+            &format!("Don't warn again for {}", site.name()),
+            "Applies when you download anyway. You can undo it in Settings.",
+        );
+    }
     let mut command = None;
     footer(ui, |ui| {
         if button(
             ui,
             ButtonKind::Primary,
             Some(Icon::Download),
-            "Download again",
+            "Download anyway",
         )
         .clicked()
         {
-            command = Some(DialogCommand::DownloadAgain(form.link.clone()));
+            command = Some(DialogCommand::DownloadAgain {
+                link: form.link.clone(),
+                quiet_site: form.site.clone().filter(|_| form.turn_off_for_site),
+            });
         }
         let existing = match &form.duplicate.standing {
             Standing::Downloaded { file, .. } => {
@@ -2047,234 +1995,6 @@ fn category_editor(ui: &mut Ui, form: &mut CategoriesForm) {
     });
 }
 
-fn settings(ui: &mut Ui, form: &mut SettingsForm) -> Option<DialogCommand> {
-    title(
-        ui,
-        "Settings",
-        "Changes apply to new connections right away.",
-    );
-    let mut command = None;
-    dialog_scroll_area(ui)
-        .max_height(ui.ctx().screen_rect().height() * 0.62)
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-        .show(ui, |ui| {
-            // Keeps the cards clear of the scroll bar.
-            ui.set_width((ui.available_width() - 14.0).max(0.0));
-            // Raised cards are lit past their left and top edges. The list
-            // never scrolls sideways, so the clip can reach into the
-            // dialog's margin on the left; at the top, space makes room.
-            // Where a raised card's lit edge reaches past the scroll area.
-            let reach = theme::control_shadow_reach();
-            if reach > 0.0 {
-                let mut clip = ui.clip_rect();
-                clip.min.x -= reach;
-                ui.set_clip_rect(clip);
-                ui.add_space(reach);
-            }
-
-            settings_card(ui, "Saving", |ui| {
-                folder_picker(ui, "Download folder", &mut form.download_dir, "");
-                ui.add_space(10.0);
-                folder_picker(ui, "Temporary folder", &mut form.temp_dir, "App data folder");
-                hint(
-                    ui,
-                    "In-progress downloads stay here until complete, then move to the download folder.",
-                );
-                ui.add_space(10.0);
-                toggle_row(
-                    ui,
-                    &mut form.organize_by_category,
-                    "Save into each category's folder",
-                    "Edit categories, their extensions, and their folders from the sidebar.",
-                );
-            });
-
-            settings_card(ui, "New downloads from the browser", |ui| {
-                choice_list(
-                    ui,
-                    &mut form.new_downloads,
-                    &[
-                        Choice {
-                            value: NewDownloadMode::AskFirst,
-                            title: "Ask first",
-                            detail: "Show the file name, folder, and queue before it starts.",
-                        },
-                        Choice {
-                            value: NewDownloadMode::StartRightAway,
-                            title: "Start right away (auto-start)",
-                            detail: "Each queue still runs only as many at once as its limit allows.",
-                        },
-                    ],
-                );
-            });
-
-            settings_card(ui, "Appearance", |ui| {
-                segmented(
-                    ui,
-                    &mut form.appearance,
-                    &[
-                        (Appearance::MatchSystem, "Match Windows"),
-                        (Appearance::Light, "Light"),
-                        (Appearance::Dark, "Dark"),
-                    ],
-                );
-                ui.add_space(10.0);
-                field_label(ui, "Colors");
-                theme_picker(ui, &mut form.color_theme);
-            });
-
-            settings_card(ui, "Window", |ui| {
-                field_label(ui, "Closing the window");
-                segmented(
-                    ui,
-                    &mut form.on_close,
-                    &[
-                        (CloseAction::HideToTray, "Keep running in the tray"),
-                        (CloseAction::Quit, "Quit Downpour"),
-                    ],
-                );
-                ui.add_space(8.0);
-                field_label(ui, "Minimizing the window");
-                segmented(
-                    ui,
-                    &mut form.on_minimize,
-                    &[
-                        (MinimizeAction::HideToTray, "Hide to the tray"),
-                        (MinimizeAction::Taskbar, "Keep on the taskbar"),
-                    ],
-                );
-                ui.add_space(4.0);
-                hint(ui, "Click the tray icon to open Downpour; right-click it to pause, resume, or quit.");
-            });
-
-            settings_card(ui, "System", |ui| {
-                toggle_row(
-                    ui,
-                    &mut form.start_with_windows,
-                    "Start with Windows",
-                    "Starts quietly in the tray when you sign in.",
-                );
-                ui.add_space(10.0);
-                toggle_row(
-                    ui,
-                    &mut form.notify,
-                    "Notify when downloads finish or fail",
-                    "Shows a Windows notification while Downpour is in the tray or in the background.",
-                );
-                ui.add_space(10.0);
-                toggle_row(
-                    ui,
-                    &mut form.keep_awake,
-                    "Keep the PC awake while downloading",
-                    "The PC can sleep again once no download is running. The screen may still turn off.",
-                );
-            });
-
-            settings_card(ui, "Speed", |ui| {
-                field_label(ui, "Connections per download");
-                let mut connections = u32::from(form.connections);
-                stepper(
-                    ui,
-                    &mut connections,
-                    u32::from(*CONNECTION_RANGE.start())..=u32::from(*CONNECTION_RANGE.end()),
-                    1,
-                    "",
-                );
-                form.connections = u8::try_from(connections).unwrap_or(*CONNECTION_RANGE.end());
-                ui.add_space(10.0);
-                toggle_row(
-                    ui,
-                    &mut form.limit_speed,
-                    "Limit total download speed",
-                    "Shared by all running downloads.",
-                );
-                if form.limit_speed {
-                    ui.add_space(6.0);
-                    stepper(ui, &mut form.limit_kib, 1..=1_000_000, 128, "KB/s");
-                }
-            });
-
-            settings_card(ui, "Video streams", |ui| {
-                field_label(ui, "Preferred quality");
-                let width = ui.available_width();
-                dropdown(ui, "settings-quality", width, &form.video_quality.label(), |ui| {
-                    for quality in VideoQuality::CHOICES {
-                        ui.selectable_value(&mut form.video_quality, quality, quality.label());
-                    }
-                });
-                ui.add_space(10.0);
-                field_label(ui, "ffmpeg");
-                ui.horizontal(|ui| {
-                    let browse_width = button_width(ui, Some(Icon::Folder), "Browse");
-                    let field_width = ui.available_width() - browse_width - ui.spacing().item_spacing.x;
-                    text_field(ui, &mut form.ffmpeg_path, "Found automatically", None, field_width);
-                    if button(ui, ButtonKind::Secondary, Some(Icon::Folder), "Browse").clicked() {
-                        if let Some(picked) = rfd::FileDialog::new().add_filter("ffmpeg", &["exe"]).pick_file() {
-                            form.ffmpeg_path = picked.display().to_string();
-                        }
-                    }
-                });
-                let configured = chosen_folder(&form.ffmpeg_path);
-                match locate_ffmpeg(configured.as_deref()) {
-                    Some(found) => hint(ui, &format!("Using {}", found.display())),
-                    None => {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(
-                                    "ffmpeg not found. Streams with separate video and audio need it to be merged.",
-                                )
-                                .font(theme::regular(12.5))
-                                .color(theme::warning()),
-                            )
-                            .wrap(),
-                        );
-                    }
-                }
-            });
-
-            settings_card(ui, "Browser", |ui| {
-                hint(
-                    ui,
-                    "Registering adds a per-user registry key for Firefox and a manifest file next to downpour-host.",
-                );
-                ui.add_space(4.0);
-                if button(ui, ButtonKind::Secondary, Some(Icon::Program), "Register browser integration").clicked() {
-                    command = Some(DialogCommand::RegisterBrowserIntegration);
-                }
-                ui.add_space(6.0);
-                if button(ui, ButtonKind::Secondary, Some(Icon::Plus), "Add to Firefox").clicked() {
-                    command = Some(DialogCommand::AddToFirefox);
-                }
-                match &form.integration_result {
-                    Some(Ok(output)) => {
-                        ui.add(egui::Label::new(egui::RichText::new(output).color(theme::success())).wrap());
-                    }
-                    Some(Err(error)) => {
-                        ui.add(egui::Label::new(egui::RichText::new(error).color(theme::danger())).wrap());
-                    }
-                    None => {}
-                }
-            });
-        });
-
-    footer(ui, |ui| {
-        if button(ui, ButtonKind::Primary, Some(Icon::Check), "Save").clicked() {
-            command = Some(DialogCommand::SaveSettings(form.to_settings()));
-        }
-        if button(
-            ui,
-            ButtonKind::Secondary,
-            None,
-            &hotkeys::CANCEL.label("Cancel"),
-        )
-        .clicked()
-        {
-            command = Some(DialogCommand::Close);
-        }
-    });
-    command
-}
-
 #[cfg(debug_assertions)]
 const DEBUG_SCROLL: &str = "downpour-debug-dialog-scroll";
 
@@ -2285,7 +2005,7 @@ pub(super) fn set_debug_scroll(ctx: &egui::Context, offset: f32) {
 }
 
 /// A vertical scroll area for a dialog body.
-fn dialog_scroll_area(ui: &Ui) -> egui::ScrollArea {
+pub(super) fn dialog_scroll_area(ui: &Ui) -> egui::ScrollArea {
     let area = egui::ScrollArea::vertical();
     #[cfg(debug_assertions)]
     if let Some(offset) = ui
@@ -2297,21 +2017,6 @@ fn dialog_scroll_area(ui: &Ui) -> egui::ScrollArea {
     #[cfg(not(debug_assertions))]
     let _ = ui;
     area
-}
-
-/// A titled group of related settings on a softly tinted card.
-fn settings_card(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui)) {
-    SETTINGS_CARD.show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            egui::RichText::new(title)
-                .font(theme::semibold(14.5))
-                .color(theme::ink()),
-        );
-        ui.add_space(6.0);
-        add_contents(ui);
-    });
-    ui.add_space(10.0);
 }
 
 #[cfg(test)]

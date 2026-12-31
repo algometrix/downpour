@@ -1,5 +1,9 @@
+use std::collections::BTreeSet;
+
 use downpour_core::{EngineSettings, Store, StoreError};
 use serde::{Deserialize, Serialize};
+
+use crate::site::Site;
 
 const SETTINGS_FILE: &str = "settings.json";
 
@@ -304,11 +308,18 @@ pub struct AppSettings {
     pub appearance: Appearance,
     pub color_theme: ColorTheme,
     pub on_close: CloseAction,
+    /// Saved under a new name: older files hold `on_minimize` with the former
+    /// default, hiding to the tray, which nobody had to choose. They start
+    /// over with the taskbar.
+    #[serde(rename = "minimize_action")]
     pub on_minimize: MinimizeAction,
     pub sign_in_start: SignInStart,
     pub notifications: DownloadNotifications,
     pub sleep: SleepWhileDownloading,
     pub list_order: ListOrder,
+    /// Sites whose already downloaded files are downloaded again without a
+    /// warning.
+    pub quiet_sites: BTreeSet<Site>,
     pub tray_notice: TrayNotice,
     /// `None` until the window has been open once.
     pub window_size: Option<WindowSize>,
@@ -331,6 +342,7 @@ impl Default for AppSettings {
             notifications: DownloadNotifications::Show,
             sleep: SleepWhileDownloading::KeepAwake,
             list_order: ListOrder::StartOrder,
+            quiet_sites: BTreeSet::new(),
             tray_notice: TrayNotice::NotShown,
             window_size: None,
             confirm_browser_downloads: None,
@@ -467,6 +479,26 @@ mod tests {
         let saved = serde_json::to_string(&shown).unwrap();
         let loaded: AppSettings = serde_json::from_str(&saved).unwrap();
         assert_eq!(loaded.tray_notice, TrayNotice::Shown);
+    }
+
+    #[test]
+    fn older_settings_minimize_to_the_taskbar() {
+        let older: AppSettings =
+            serde_json::from_str(r#"{"on_close":"hide_to_tray","on_minimize":"hide_to_tray"}"#)
+                .unwrap();
+        assert_eq!(older.on_close, CloseAction::HideToTray);
+        assert_eq!(older.on_minimize, MinimizeAction::Taskbar);
+    }
+
+    #[test]
+    fn choosing_to_minimize_to_the_tray_survives_a_save() {
+        let chosen = AppSettings {
+            on_minimize: MinimizeAction::HideToTray,
+            ..AppSettings::default()
+        };
+        let saved = serde_json::to_string(&chosen).unwrap();
+        let loaded: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.on_minimize, MinimizeAction::HideToTray);
     }
 
     #[test]

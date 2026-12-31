@@ -17,6 +17,8 @@ use downpour_core::{
 use downpour_protocol::messages::{BrowserDownload, QualityPick, StreamHint};
 use url::Url;
 
+use crate::site::Site;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrowserLink {
     item: BrowserDownload,
@@ -60,6 +62,11 @@ impl BrowserLink {
 
     pub fn page(&self) -> Option<&Url> {
         self.page.as_ref()
+    }
+
+    /// The site the user is on: the page's, or the link's own without a page.
+    pub fn site(&self) -> Option<Site> {
+        Site::of_url(self.page.as_ref().unwrap_or(&self.url))
     }
 
     /// `Some` when the link is a video stream's manifest.

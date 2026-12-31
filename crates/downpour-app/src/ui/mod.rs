@@ -17,6 +17,7 @@ mod live_speed;
 #[cfg(debug_assertions)]
 pub mod screenshot;
 mod selection;
+mod settings_dialog;
 mod sidebar;
 mod stats;
 mod theme;
@@ -48,9 +49,10 @@ use crate::platform;
 use crate::tray::{QuitRequest, Tray, WindowStart};
 use dialogs::{
     AddUrlForm, BrowserForm, CategoriesForm, Dialog, DialogCommand, DuplicateForm, QueueForm,
-    RefreshForm, RemoveForm, RenameFileForm, SettingsForm,
+    RefreshForm, RemoveForm, RenameFileForm,
 };
 use selection::{Pick, Selection};
+use settings_dialog::{SettingsForm, SettingsPage};
 use theme::Placement;
 use toasts::{ToastKind, Toasts};
 
@@ -173,7 +175,7 @@ pub enum Action {
     Reveal(PathBuf),
     OpenAddUrl,
     OpenLinkGrabber,
-    OpenSettings,
+    OpenSettings(SettingsPage),
     PauseAll,
     ResumeAll,
     SetNewDownloadMode(NewDownloadMode),
@@ -418,6 +420,8 @@ impl App {
             None => handling_for(self.settings.new_downloads),
         };
         self.inbox.set_handling(handling);
+        self.inbox
+            .set_quiet_sites(self.settings.quiet_sites.clone());
     }
 
     /// Announces each download that newly completed, failed, or ran out of room.
@@ -542,8 +546,8 @@ impl App {
                 self.dialog = Some(Dialog::LinkGrabber(link_grabber::LinkGrabberForm::new()));
                 Ok(())
             }
-            Action::OpenSettings => {
-                self.dialog = Some(Dialog::Settings(SettingsForm::new(&self.settings)));
+            Action::OpenSettings(page) => {
+                self.dialog = Some(Dialog::Settings(SettingsForm::new(&self.settings, page)));
                 Ok(())
             }
             Action::MoveInQueue(ids, place) => self.manager.move_in_queue(&ids, place),
@@ -714,6 +718,22 @@ impl App {
         }
     }
 
+    fn download_again(&mut self, link: BrowserLink) {
+        match self.settings.new_downloads {
+            NewDownloadMode::AskFirst => self.dialog = Some(self.browser_dialog(link)),
+            NewDownloadMode::StartRightAway => {
+                self.dialog = None;
+                if let Err(error) = crate::inbox::add_browser_link(&self.manager, link) {
+                    self.toasts.push(
+                        ToastKind::Error,
+                        "Could not add the download",
+                        error.to_string(),
+                    );
+                }
+            }
+        }
+    }
+
     fn save_settings(&mut self) {
         if let Err(error) = self.settings.save(&self.store) {
             self.toasts.push(
@@ -823,21 +843,14 @@ impl App {
                 self.dialog = Some(self.browser_dialog(link));
             }
             // Asked already, so it goes on as any new link would.
-            DialogCommand::DownloadAgain(link) => match self.settings.new_downloads {
-                NewDownloadMode::AskFirst => {
-                    self.dialog = Some(self.browser_dialog(link));
+            DialogCommand::DownloadAgain { link, quiet_site } => {
+                if let Some(site) = quiet_site {
+                    self.settings.quiet_sites.insert(site);
+                    self.sync_inbox_handling();
+                    self.save_settings();
                 }
-                NewDownloadMode::StartRightAway => {
-                    self.dialog = None;
-                    if let Err(error) = crate::inbox::add_browser_link(&self.manager, link) {
-                        self.toasts.push(
-                            ToastKind::Error,
-                            "Could not add the download",
-                            error.to_string(),
-                        );
-                    }
-                }
-            },
+                self.download_again(link);
+            }
             DialogCommand::OpenFile(path) => {
                 self.dialog = None;
                 if let Err(error) = platform::open_file(&path) {
@@ -1036,7 +1049,9 @@ pub fn show_window(ctx: &egui::Context) {
     crate::platform::show_main_window();
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    if platform::may_take_focus() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
 }
 
 /// Where the window is, so hiding to the tray is requested once.

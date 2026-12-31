@@ -8,6 +8,7 @@ mod extensions;
 mod inbox;
 mod ipc_server;
 mod platform;
+mod site;
 mod tray;
 mod ui;
 
@@ -47,9 +48,12 @@ fn is_already_running(data_dir: &std::path::Path, start: WindowStart) -> bool {
         return false;
     };
     match start {
-        WindowStart::Open => endpoint
-            .send(AppRequest::Show, SHOW_EXISTING_TIMEOUT)
-            .is_ok_and(|reply| reply == AppReply::Shown),
+        WindowStart::Open => {
+            platform::hand_focus_to(endpoint.pid);
+            endpoint
+                .send(AppRequest::Show, SHOW_EXISTING_TIMEOUT)
+                .is_ok_and(|reply| reply == AppReply::Shown)
+        }
         WindowStart::InTray => endpoint
             .send(AppRequest::Ping, SHOW_EXISTING_TIMEOUT)
             .is_ok_and(|reply| matches!(reply, AppReply::Pong { .. })),
@@ -166,7 +170,7 @@ fn run(data_dir: PathBuf, start: WindowStart) -> Result<(), StartupError> {
         runtime.handle().clone(),
     )?;
 
-    let inbox = Arc::new(Inbox::new(manager.clone(), settings.new_downloads));
+    let inbox = Arc::new(Inbox::new(manager.clone(), &settings));
     let _ipc = ipc_server::start(&data_dir, Arc::clone(&inbox)).map_err(StartupError::Ipc)?;
 
     let size = settings.window_size.unwrap_or(WindowSize::DEFAULT);

@@ -20,6 +20,13 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
+    #[cfg(all(test, windows))]
+    pub fn for_test(hwnd: windows_sys::Win32::Foundation::HWND) -> MainWindow {
+        MainWindow {
+            handle: hwnd as isize,
+        }
+    }
+
     #[cfg(windows)]
     pub fn hwnd(self) -> windows_sys::Win32::Foundation::HWND {
         self.handle as windows_sys::Win32::Foundation::HWND
@@ -59,7 +66,8 @@ pub fn remember_main_window(
     MAIN_WINDOW.get().copied()
 }
 
-/// Shows, restores, and focuses the main window natively. Returns whether
+/// Shows, restores, and focuses the main window natively, on the virtual
+/// desktop the user is on. Returns whether
 /// this platform did it; elsewhere the egui viewport commands must do.
 pub fn show_main_window() -> bool {
     let Some(window) = MAIN_WINDOW.get() else {
@@ -69,10 +77,19 @@ pub fn show_main_window() -> bool {
 }
 
 #[cfg(windows)]
-fn show_native(window: MainWindow) -> bool {
+pub(crate) fn show_native(window: MainWindow) -> bool {
+    use crate::desktop::virtual_desktop;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
+
+    match virtual_desktop::bring_to_current(window) {
+        Ok(placement) => tracing::debug!(?placement, "checked the window's virtual desktop"),
+        // Shown where it is, the window can still be found.
+        Err(error) => {
+            tracing::warn!(%error, "could not move the window to the current virtual desktop")
+        }
+    }
     let hwnd = window.hwnd();
     // SAFETY: the handle belongs to this process's main window, which lives
     // until the process exits; these calls only change how it is shown.
@@ -82,9 +99,34 @@ fn show_native(window: MainWindow) -> bool {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         }
-        SetForegroundWindow(hwnd);
+        if may_take_focus() {
+            SetForegroundWindow(hwnd);
+        }
     }
     true
+}
+
+/// A copy that takes screenshots of itself stays behind the user's windows.
+pub fn may_take_focus() -> bool {
+    #[cfg(debug_assertions)]
+    if crate::ui::screenshot::is_reviewing() {
+        return false;
+    }
+    true
+}
+
+/// Lets the running copy with this process ID come to the front. Windows
+/// allows that only to the program the user just started, which is this one.
+pub fn hand_focus_to(process_id: u32) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+        // SAFETY: takes a process ID only. Refused when this process has no
+        // focus to give; the window then opens without it.
+        unsafe { AllowSetForegroundWindow(process_id) };
+    }
+    #[cfg(not(windows))]
+    let _ = process_id;
 }
 
 #[cfg(not(windows))]
@@ -106,7 +148,7 @@ pub fn minimize_to_tray() -> bool {
 }
 
 #[cfg(windows)]
-fn minimize_to_tray_native(window: MainWindow) -> bool {
+pub(crate) fn minimize_to_tray_native(window: MainWindow) -> bool {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowPlacement, SetWindowPlacement, ShowWindow, SW_SHOWMINNOACTIVE, WINDOWPLACEMENT,
