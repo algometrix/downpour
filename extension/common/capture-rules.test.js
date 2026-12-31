@@ -62,10 +62,11 @@ test("media detection", () => {
 });
 
 test("a quality is shown with its file's size when known", () => {
-  assert.equal(rules.labelWithSize("1080p", 5 * 1024 * 1024), "1080p · 5.0 MB");
-  assert.equal(rules.labelWithSize("720p", null), "720p");
-  assert.equal(rules.labelWithSize("", 1536), "1.5 KB");
-  assert.equal(rules.labelWithSize("", null), "");
+  assert.equal(rules.labelWithSize("1080p", { sizeBytes: 5 * 1024 * 1024 }), "1080p · 5.0 MB");
+  assert.equal(rules.labelWithSize("1080p", { sizeBytes: 5 * 1024 * 1024, isEstimate: true }), "1080p · ~5.0 MB");
+  assert.equal(rules.labelWithSize("720p", { sizeBytes: null }), "720p");
+  assert.equal(rules.labelWithSize("", { sizeBytes: 1536 }), "1.5 KB");
+  assert.equal(rules.labelWithSize("", undefined), "");
 });
 
 test("file names and sizes", () => {
@@ -114,10 +115,66 @@ test("describes multivariant, media, and DASH playlists", () => {
     "https://other.example/480.m3u8",
   ]);
   assert.equal(rules.describePlaylist("#EXTM3U\n#EXTINF:4,\nseg0.ts\n", "https://cdn.example/").kind, "media");
-  const mpd = '<MPD><Period><AdaptationSet><Representation id="v" height="720"/><Representation height="1080"/></AdaptationSet></Period></MPD>';
+  const mpd = '<MPD><Period><AdaptationSet mimeType="video/mp4"><Representation id="v" height="720"/><Representation height="1080"/></AdaptationSet></Period></MPD>';
   assert.deepEqual(rules.describePlaylist(mpd, "https://cdn.example/").heights, [1080, 720]);
   assert.equal(rules.describePlaylist("<html>", "https://cdn.example/").kind, "unknown");
   assert.equal(rules.qualitySummary([1080, 720]), "1080p, 720p");
+});
+
+test("a stream's sizes are estimated from its bitrates and length", () => {
+  const hls = [
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=6000000,AVERAGE-BANDWIDTH=4000000,RESOLUTION=1920x1080",
+    "1080.m3u8",
+    "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2500000,BANDWIDTH=3000000,RESOLUTION=1920x1080",
+    "1080-low.m3u8",
+    "#EXT-X-STREAM-INF:PROGRAM-ID=1, BANDWIDTH=800000,RESOLUTION=640x360",
+    "360.m3u8",
+    "#EXT-X-STREAM-INF:RESOLUTION=426x240",
+    "240.m3u8",
+  ].join("\n");
+  const { bitrates } = rules.describePlaylist(hls, "https://cdn.example/");
+  assert.deepEqual(bitrates, [
+    { height: 1080, bitsPerSecond: 4000000 },
+    { height: 360, bitsPerSecond: 800000 },
+  ], "the variant the app picks, by its average; none for a quality that does not say");
+  assert.deepEqual(rules.estimatedStreamSizes(bitrates, 10), [
+    { height: 1080, sizeBytes: 5000000, isEstimate: true },
+    { height: 360, sizeBytes: 1000000, isEstimate: true },
+  ]);
+
+  const mpd = `<MPD><Period>
+    <AdaptationSet mimeType="video/mp4"><Representation bandwidth="2000000" height="720"/></AdaptationSet>
+    <AdaptationSet contentType="audio"><Representation bandwidth="64000"/><Representation bandwidth="128000"/></AdaptationSet>
+  </Period></MPD>`;
+  assert.deepEqual(rules.describePlaylist(mpd, "https://cdn.example/").bitrates, [{ height: 720, bitsPerSecond: 2128000 }]);
+
+  const unnamed = rules.describePlaylist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800\na.m3u8", "https://cdn.example/");
+  assert.deepEqual(unnamed.bitrates, [{ height: null, bitsPerSecond: 800 }]);
+  for (const duration of [Infinity, NaN, null, undefined, 0, 2 ** 32]) {
+    assert.deepEqual(rules.estimatedStreamSizes(bitrates, duration), [], String(duration));
+  }
+  assert.deepEqual(rules.estimatedStreamSizes(undefined, 10), [], "a stream found by an older version");
+});
+
+test("DASH tracks are told apart as the app does", () => {
+  const described = (sets, attributes = "") => {
+    const { heights, bitrates } = rules.describePlaylist(`<MPD${attributes}><Period>${sets}</Period></MPD>`, "https://cdn.example/");
+    return { heights, bitrates };
+  };
+  const video = '<AdaptationSet mimeType="video/mp4"><Representation bandwidth="2000" height="720"/></AdaptationSet>';
+  const sound = '<AdaptationSet mimeType="audio/mp4"><Representation bandwidth="100"/></AdaptationSet>';
+  const only720 = (bitsPerSecond) => ({ heights: [720], bitrates: [{ height: 720, bitsPerSecond }] });
+
+  const thumbnails = '<AdaptationSet mimeType="image/jpeg"><Representation bandwidth="12" height="1800"/></AdaptationSet>';
+  assert.deepEqual(described(video + thumbnails), only720(2000), "thumbnails are no quality");
+  const bothKinds = '<AdaptationSet mimeType="video/mp4"><ContentComponent contentType="audio"/><Representation bandwidth="2000" height="720"/></AdaptationSet>';
+  assert.deepEqual(described(bothKinds), only720(2000), "a component does not make the set sound");
+  const withSound = '<AdaptationSet mimeType="video/mp4" codecs="avc1.4d401e, mp4a.40.2"><Representation bandwidth="2000" height="720"/></AdaptationSet>';
+  assert.deepEqual(described(withSound + sound), only720(2000), "sound inside is not counted twice");
+  const heightOnSet = '<AdaptationSet contentType="video" height="720"><Representation bandwidth="2000"/></AdaptationSet>';
+  assert.deepEqual(described(heightOnSet + sound), only720(2100), "the height is inherited");
+  assert.deepEqual(described(video, ' type="dynamic"'), { heights: [720], bitrates: [] }, "live");
 });
 
 test("the video button picks the frame's stream for blob players", () => {
@@ -506,9 +563,10 @@ test("a stream read again gets its qualities and hides its variants", () => {
   const variant = { kind: "stream", url: "https://cdn.example/v/720.m3u8", heights: [] };
   const master = { kind: "stream", url: "https://cdn.example/v/master.m3u8", playlistKind: "unknown", heights: [], variantUrls: [] };
   const file = { kind: "file", url: "https://cdn.example/clip.mp4" };
-  const playlist = { kind: "multivariant", heights: [1080, 720], variantUrls: [variant.url] };
+  const bitrates = [{ height: 1080, bitsPerSecond: 4000000 }];
+  const playlist = { kind: "multivariant", heights: [1080, 720], bitrates, variantUrls: [variant.url] };
   assert.deepEqual(rules.withPlaylistRead([variant, master, file], master.url, playlist), [
-    { ...master, playlistKind: "multivariant", heights: [1080, 720], variantUrls: [variant.url] },
+    { ...master, playlistKind: "multivariant", heights: [1080, 720], bitrates, variantUrls: [variant.url] },
     file,
   ]);
   const media = { kind: "media", heights: [], variantUrls: ["https://cdn.example/v/seg.ts"] };

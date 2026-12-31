@@ -317,7 +317,10 @@ const DownpourRules = (() => {
    * What a fetched playlist is. A multivariant HLS playlist lists the
    * qualities (it is the one to download); a media playlist lists the pieces
    * of one quality and is usually requested right after its multivariant.
-   * @returns {{kind: "multivariant" | "media" | "dash" | "unknown", heights: number[], variantUrls: string[]}}
+   * `bitrates` holds the bits per second of each quality, sound included, for
+   * those that tell; the height is null for a quality that does not name one.
+   * @returns {{kind: "multivariant" | "media" | "dash" | "unknown", heights: number[], variantUrls: string[],
+   *   bitrates: Array<{height: number | null, bitsPerSecond: number}>}}
    */
   function describePlaylist(text, baseUrl) {
     const body = String(text ?? "");
@@ -349,15 +352,97 @@ const DownpourRules = (() => {
         }
       }
       const kind = lines.some((line) => line.startsWith("#EXT-X-STREAM-INF")) ? "multivariant" : "media";
-      return { kind, heights: [...heights].sort((a, b) => b - a), variantUrls };
+      return { kind, heights: [...heights].sort((a, b) => b - a), variantUrls, bitrates: hlsBitrates(lines) };
     }
     if (/<MPD[\s>]/.test(body)) {
-      for (const match of body.matchAll(/<Representation\b[^>]*\bheight="(\d+)"/g)) {
-        heights.add(Number(match[1]));
+      const tracks = dashTracks(body);
+      for (const track of tracks) {
+        if (track.role !== "audio" && track.height) heights.add(track.height);
       }
-      return { kind: "dash", heights: [...heights].sort((a, b) => b - a), variantUrls };
+      const isLive = /<MPD\b[^>]*\stype="dynamic"/.test(body);
+      return { kind: "dash", heights: [...heights].sort((a, b) => b - a), variantUrls, bitrates: isLive ? [] : dashBitrates(tracks) };
     }
-    return { kind: "unknown", heights: [], variantUrls };
+    return { kind: "unknown", heights: [], variantUrls, bitrates: [] };
+  }
+
+  /** One variant per height, the one the app downloads: that with the highest peak. */
+  function variantPerHeight(variants) {
+    const chosen = new Map();
+    for (const variant of variants) {
+      const known = chosen.get(variant.height);
+      if (variant.peak > 0 && !(known?.peak >= variant.peak)) chosen.set(variant.height, variant);
+    }
+    return [...chosen.values()];
+  }
+
+  /**
+   * An HLS variant's bandwidth already includes its separate sound track. The
+   * average tells the size better than the peak.
+   */
+  function hlsBitrates(lines) {
+    const numberIn = (line, pattern) => Number(pattern.exec(line)?.[1] ?? 0);
+    return variantPerHeight(
+      lines
+        .filter((line) => line.startsWith("#EXT-X-STREAM-INF"))
+        .map((line) => ({
+          height: numberIn(line, /RESOLUTION=\d+x(\d+)/i) || null,
+          peak: numberIn(line, /[:,]\s*BANDWIDTH=(\d+)/i),
+          average: numberIn(line, /AVERAGE-BANDWIDTH=(\d+)/i),
+        })),
+    ).map(({ height, peak, average }) => ({ height, bitsPerSecond: average || peak }));
+  }
+
+  // Mirrors AUDIO_CODECS and media_role in downpour-core's stream/dash.rs.
+  const DASH_SOUND_CODEC = /^(?:mp4a|opus|ac-3|ec-3|vorbis|flac|mp3)/;
+
+  /** The video and sound tracks of a manifest; subtitles and thumbnails are left out, as in the app. */
+  function dashTracks(manifest) {
+    const attributeIn = (tag, name) => new RegExp(`\\s${name}="([^"]*)"`).exec(tag)?.[1];
+    const tracks = [];
+    let set = "";
+    for (const [tag, name] of manifest.matchAll(/<(AdaptationSet|Representation)\b[^>]*>/g)) {
+      if (name === "AdaptationSet") {
+        set = tag;
+        continue;
+      }
+      const inherited = (attribute) => attributeIn(tag, attribute) ?? attributeIn(set, attribute) ?? "";
+      const isOf = (kind) => attributeIn(set, "contentType") === kind || inherited("mimeType").startsWith(`${kind}/`);
+      if (!isOf("video") && !isOf("audio")) continue;
+      const codecs = inherited("codecs").split(",").map((codec) => codec.trim());
+      const hasSound = codecs.length > 1 && codecs.some((codec) => DASH_SOUND_CODEC.test(codec));
+      tracks.push({
+        role: !isOf("video") ? "audio" : hasSound ? "combined" : "video",
+        height: Number(inherited("height")) || null,
+        peak: Number(attributeIn(tag, "bandwidth") ?? 0),
+      });
+    }
+    return tracks;
+  }
+
+  /** DASH mostly lists sound on its own; the app adds the best sound track to a video without one. */
+  function dashBitrates(tracks) {
+    const sound = Math.max(0, ...tracks.filter((track) => track.role === "audio").map((track) => track.peak));
+    return variantPerHeight(tracks.filter((track) => track.role !== "audio"))
+      .map(({ role, height, peak }) => ({ height, bitsPerSecond: peak + (role === "video" ? sound : 0) }));
+  }
+
+  // Some players give a live stream a huge finite length instead of Infinity.
+  const MAX_ESTIMATED_SECONDS = 48 * 60 * 60;
+
+  /**
+   * About how large each quality of a stream is, from its bitrate and how
+   * long the video plays. Empty when that length cannot be a video's. A live
+   * HLS stream whose player counts its length up is not told apart.
+   * @param {Array<{height: number | null, bitsPerSecond: number}> | undefined} bitrates from describePlaylist
+   * @returns {Array<{height: number | null, sizeBytes: number, isEstimate: true}>}
+   */
+  function estimatedStreamSizes(bitrates, durationSeconds) {
+    if (!(durationSeconds > 0 && durationSeconds <= MAX_ESTIMATED_SECONDS)) return [];
+    return (bitrates ?? []).map(({ height, bitsPerSecond }) => ({
+      height,
+      sizeBytes: Math.round((bitsPerSecond * durationSeconds) / 8),
+      isEstimate: true,
+    }));
   }
 
   /** `text` as an absolute http(s) URL, or null. */
@@ -528,7 +613,7 @@ const DownpourRules = (() => {
    * variants are hidden as on detection.
    * @param {Array} list the tab's media, newest first
    * @param {string} url the stream's address
-   * @param {{kind: string, heights: number[], variantUrls: string[]}} playlist from `describePlaylist`
+   * @param {{kind: string, heights: number[], bitrates: Array, variantUrls: string[]}} playlist from `describePlaylist`
    */
   function withPlaylistRead(list, url, playlist) {
     const stream = list.find((entry) => entry.kind === "stream" && entry.url === url);
@@ -540,7 +625,7 @@ const DownpourRules = (() => {
       return null;
     }
     const variantUrls = playlist.kind === "multivariant" ? playlist.variantUrls : [];
-    const updated = { ...stream, playlistKind: playlist.kind, heights: playlist.heights, variantUrls };
+    const updated = { ...stream, playlistKind: playlist.kind, heights: playlist.heights, bitrates: playlist.bitrates, variantUrls };
     return list
       .filter((entry) => !variantUrls.includes(entry.url))
       .map((entry) => (entry === stream ? updated : entry));
@@ -983,8 +1068,9 @@ const DownpourRules = (() => {
   /**
    * The files whose sizes the button and its menu show, one per quality, with
    * the size when it is already known. The height is null for a single file.
-   * Empty for a stream, whose playlist does not say, and when nothing is
-   * known; files on this computer that the settings leave alone are left out.
+   * Empty for a stream, whose sizes estimatedStreamSizes gives, and when
+   * nothing is known; files on this computer that the settings leave alone
+   * are left out.
    * @returns {Array<{height: number | null, url: string, size: number | null | undefined}>}
    */
   function filesToMeasure(offer, pageUrl, settings) {
@@ -995,9 +1081,14 @@ const DownpourRules = (() => {
       .map(({ height, url, size }) => ({ height, url, size }));
   }
 
-  /** "720p · 5.8 MB": a quality and its file's size, each only when known. */
-  function labelWithSize(label, sizeBytes) {
-    return [label, sizeBytes ? formatBytes(sizeBytes) : ""].filter(Boolean).join(" · ");
+  /**
+   * "720p · 5.8 MB", or "720p · ~5.8 MB" for an estimate: a quality and its
+   * size, each only when known.
+   * @param {{sizeBytes: number | null, isEstimate?: boolean} | undefined} size
+   */
+  function labelWithSize(label, size) {
+    const shownSize = size?.sizeBytes ? `${size.isEstimate ? "~" : ""}${formatBytes(size.sizeBytes)}` : "";
+    return [label, shownSize].filter(Boolean).join(" · ");
   }
 
   function formatBytes(bytes) {
@@ -1128,6 +1219,7 @@ const DownpourRules = (() => {
     sourceForQuality,
     nominalHeight,
     filesToMeasure,
+    estimatedStreamSizes,
     labelWithSize,
     pickVideoSource,
     needsPlaylistRead,

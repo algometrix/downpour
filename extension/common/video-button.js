@@ -39,7 +39,7 @@
   //   { kind: "notice", outcome: "done" | "error", message }.
   let status = { kind: "idle" };
   let choices = []; // the stream's qualities, best first
-  let sizes = new Map(); // bytes by the height of a choice; a single file has the height null
+  let sizes = new Map(); // { sizeBytes, isEstimate } by the height of a choice; a single file has the height null
   // Only the newest reply may set `choices` or `sizes`.
   let latestChoicesRequest = 0;
   let latestSizesRequest = 0;
@@ -374,11 +374,11 @@
   /**
    * Asks what the video offers. A stream or file is often found only after
    * the player loads it, so this runs again once the video has loaded and
-   * when the pointer comes back to the button. The sizes may need requests
-   * to the server, so the qualities do not wait for them.
+   * when the pointer comes back to the button. A stream's sizes need
+   * the playlist that listing its qualities reads, so they come second.
    */
-  function refreshOffer() {
-    refreshChoices();
+  async function refreshOffer() {
+    await refreshChoices();
     refreshSizes();
   }
 
@@ -409,7 +409,7 @@
     const playing = playingIn(video);
     let reply;
     try {
-      reply = await browser.runtime.sendMessage({ type: "video-sizes", ...playing });
+      reply = await browser.runtime.sendMessage({ type: "video-sizes", ...playing, durationSeconds: video.duration });
     } catch (error) {
       console.warn("Downpour: could not get the video's sizes", error);
       return;
@@ -419,7 +419,7 @@
       console.warn("Downpour: could not get the video's sizes", reply?.message);
       return;
     }
-    sizes = new Map(reply.sizes.map((file) => [file.height, file.sizeBytes]));
+    sizes = new Map(reply.sizes.map((size) => [size.height, size]));
     render();
   }
 
@@ -434,9 +434,9 @@
     }
   }
 
-  /** The size of a choice's file, or null when unknown. */
+  /** The size of a choice, or undefined when unknown. */
   function sizeOf(choice) {
-    return sizes.get(choice?.height ?? null) ?? null;
+    return sizes.get(choice?.height ?? null);
   }
 
   function drawMenu() {
@@ -554,6 +554,12 @@
     if (event.target === current) render();
   }
 
+  // A stream's player may tell the length only after the video has loaded,
+  // and its estimated sizes need it.
+  function onDurationChange(event) {
+    if (event.target === current && Number.isFinite(current.duration)) refreshSizes();
+  }
+
   function onVideoLoaded(event) {
     if (event.target === current) {
       forgetOffer();
@@ -606,6 +612,7 @@
   // A video's height is known once it loads and changes when the player
   // switches quality; the label follows it.
   document.addEventListener("resize", onVideoResize, { capture: true });
+  document.addEventListener("durationchange", onDurationChange, { capture: true });
   document.addEventListener("playing", onVideoReady, { capture: true });
   window.addEventListener("scroll", place, { capture: true, passive: true });
   window.addEventListener("resize", place, { passive: true });

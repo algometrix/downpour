@@ -659,6 +659,7 @@ async function recordStream(details, format) {
     url: details.url,
     playlistKind: playlist.kind,
     heights: playlist.heights,
+    bitrates: playlist.bitrates,
     // Only a multivariant playlist's entries are other playlists to hide.
     variantUrls: playlist.kind === "multivariant" ? playlist.variantUrls : [],
     title: DownpourRules.videoTitle(page.title),
@@ -796,7 +797,7 @@ async function readPlaylistAgain(tabId, stream, cookieStoreId) {
 }
 
 function withPlaylist(stream, playlist) {
-  return { ...stream, playlistKind: playlist.kind, heights: playlist.heights };
+  return { ...stream, playlistKind: playlist.kind, heights: playlist.heights, bitrates: playlist.bitrates };
 }
 
 async function pageOf(tabId) {
@@ -950,13 +951,22 @@ function requestVideoSizeOnce(url, credentials) {
   return size;
 }
 
-/** The sizes of the files the on-video button and its menu offer (see DownpourRules.filesToMeasure). */
+/**
+ * The sizes of what the on-video button and its menu offer: estimates for a
+ * stream, what the server says for files (see DownpourRules.filesToMeasure).
+ * A stream's playlist is not read here: `videoQualities` did that first.
+ */
 async function videoSizes(message, sender) {
   const settings = await loadSettings();
   if (DownpourRules.isIgnoredLocalVideo(message.src, sender.url, settings)) {
     return { type: "video-sizes", sizes: [] };
   }
-  const offer = await videoOfferFor(await videoSourceFor(message, sender), message, sender);
+  const source = await videoSourceFor(message, sender);
+  const remembered = source && unlistedPlaylists.recall(sender.tab.id, source.url);
+  const offer = await videoOfferFor(remembered ? withPlaylist(source, remembered) : source, message, sender);
+  if (offer?.kind === "stream") {
+    return { type: "video-sizes", sizes: DownpourRules.estimatedStreamSizes(offer.source.bitrates, message.durationSeconds) };
+  }
   const files = DownpourRules.filesToMeasure(offer, sender.url, settings);
   const credentials = credentialsFor(sender.tab);
   const sizes = await Promise.all(
