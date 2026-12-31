@@ -657,7 +657,7 @@ impl App {
         self.awaiting_refresh = Some(id);
         // The next link must open the refresh dialog, even with auto-start on.
         self.sync_inbox_handling();
-        match download_page(download) {
+        match download.page() {
             Some(page) => {
                 self.report_io("Could not open the page", platform::open_web_page(&page));
                 self.toasts.push(
@@ -1005,18 +1005,6 @@ fn local_time(unix: u64) -> Option<chrono::NaiveDateTime> {
     let unix = i64::try_from(unix).ok()?;
     chrono::DateTime::from_timestamp(unix, 0)
         .map(|time| time.with_timezone(&chrono::Local).naive_local())
-}
-
-/// The page a download came from: the saved page, else the referrer the
-/// browser sent (older entries and some captured downloads only have that).
-pub fn download_page(download: &DownloadView) -> Option<Url> {
-    download.page_url.clone().or_else(|| {
-        download
-            .referrer
-            .as_deref()
-            .and_then(|referrer| Url::parse(referrer).ok())
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-    })
 }
 
 /// Runs `downpour-host install --yes` from next to this executable. The user

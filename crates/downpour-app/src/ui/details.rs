@@ -7,7 +7,7 @@ use super::theme::Depth;
 use super::widgets::{
     button, elided, file_tile, galley, icon_button, pill, progress_ring, segment_bar, ButtonKind,
 };
-use super::{download_page, format, hotkeys, theme, Action, Catalog};
+use super::{format, hotkeys, theme, Action, Catalog};
 
 const RING_RADIUS: f32 = 62.0;
 /// The ring's stroke, as `widgets::progress_ring` draws it.
@@ -360,7 +360,7 @@ fn information(
     if link(ui, &hotkeys::COPY_ADDRESS.label("Copy address")) {
         actions.push(Action::CopyText(download.url.to_string()));
     }
-    if let Some(page) = download_page(download) {
+    if let Some(page) = download.page() {
         ui.add_space(6.0);
         info_row(ui, "Found on", page.as_str());
         ui.horizontal(|ui| {

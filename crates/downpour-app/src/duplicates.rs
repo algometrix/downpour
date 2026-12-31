@@ -1,11 +1,13 @@
 //! Whether a link from the browser is a download the user already has.
 //!
-//! The same address is the same file. A video stream's address usually
-//! carries a token that changes with every visit, so a stream counts as the
-//! same when it was found on the same page.
+//! The same address is usually the same file. Some sites, though, serve every
+//! file from one address and decide by the page the visitor came from, so an
+//! address met on another page counts only when the sizes agree as well. When
+//! either page is unknown, the address alone decides. A video stream's address
+//! usually carries a token that changes with every visit, so a stream counts
+//! as the same when it was found on the same page.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use downpour_core::category::CategoryId;
@@ -86,32 +88,49 @@ pub struct Classified {
     pub repeats: usize,
 }
 
-/// What makes two links one download: the same address, or, for streams
-/// (whose addresses carry changing tokens), the same page.
+/// What tells whether two links are one download (see the module's rules).
 #[derive(Debug)]
 struct Identity {
     address: Url,
-    stream_page: Option<Url>,
+    page: Option<Url>,
+    size: Option<u64>,
+    is_stream: bool,
 }
 
 impl Identity {
     fn of_link(link: &BrowserLink) -> Identity {
         Identity {
-            address: address_key(link.url()),
-            stream_page: link.stream().and(link.page().cloned()),
+            address: without_fragment(link.url()),
+            page: link.page().map(without_fragment),
+            size: link.size(),
+            is_stream: link.stream().is_some(),
         }
     }
 
     fn of_download(download: &DownloadView) -> Identity {
         Identity {
-            address: address_key(&download.url),
-            stream_page: download.stream.as_ref().and(download.page_url.clone()),
+            address: without_fragment(&download.url),
+            page: download.page().as_ref().map(without_fragment),
+            size: download.size,
+            is_stream: download.stream.is_some(),
         }
     }
 
     fn same_download(&self, other: &Identity) -> bool {
-        self.address == other.address
-            || (self.stream_page.is_some() && self.stream_page == other.stream_page)
+        let same_page = self.page.is_some() && self.page == other.page;
+        if self.is_stream && other.is_stream && same_page {
+            return true;
+        }
+        self.address == other.address && (!self.is_on_another_page(other) || self.same_size(other))
+    }
+
+    /// An unknown page is no evidence of another one.
+    fn is_on_another_page(&self, other: &Identity) -> bool {
+        matches!((&self.page, &other.page), (Some(page), Some(other_page)) if page != other_page)
+    }
+
+    fn same_size(&self, other: &Identity) -> bool {
+        self.size.is_some() && self.size == other.size
     }
 }
 
@@ -121,31 +140,24 @@ pub fn classify(
     downloads: &[DownloadView],
     file_exists: impl Fn(&Path) -> bool,
 ) -> Classified {
-    let mut addresses: HashSet<Url> = HashSet::new();
-    let mut stream_pages: HashSet<Url> = HashSet::new();
+    let mut kept: Vec<Identity> = Vec::new();
     let mut classified = Classified {
         arrivals: Vec::new(),
         repeats: 0,
     };
     for link in links {
         let identity = Identity::of_link(&link);
-        let repeated = addresses.contains(&identity.address)
-            || identity
-                .stream_page
-                .as_ref()
-                .is_some_and(|page| stream_pages.contains(page));
-        if repeated {
+        if kept.iter().any(|earlier| identity.same_download(earlier)) {
             classified.repeats += 1;
             continue;
         }
-        addresses.insert(identity.address.clone());
-        stream_pages.extend(identity.stream_page.clone());
         classified
             .arrivals
             .push(match find_duplicate(&identity, downloads, &file_exists) {
                 Some(duplicate) => Arrival::Known(link, duplicate),
                 None => Arrival::New(link),
             });
+        kept.push(identity);
     }
     classified
 }
@@ -180,8 +192,8 @@ fn find_duplicate(
 }
 
 /// The address without its `#fragment`, which only scrolls the page and
-/// is not a different file.
-fn address_key(url: &Url) -> Url {
+/// is not a different file or page.
+fn without_fragment(url: &Url) -> Url {
     let mut url = url.clone();
     url.set_fragment(None);
     url
@@ -289,6 +301,58 @@ mod tests {
     }
 
     #[test]
+    fn one_address_on_two_pages_is_two_files_unless_the_sizes_agree() {
+        let address = "https://site.example/download";
+        let first_page = "https://site.example/files/first";
+        let second_page = "https://site.example/files/second";
+        let on_first_page = |size| DownloadView {
+            page_url: Some(Url::parse(first_page).unwrap()),
+            size,
+            ..finished(1, address, Some(5))
+        };
+        let link_from = |page: &str, size| {
+            BrowserLink::parse(BrowserDownload {
+                page_url: Some(page.into()),
+                size,
+                ..item(address)
+            })
+            .unwrap()
+        };
+        let is_duplicate = |link: BrowserLink, download: DownloadView| {
+            duplicate_of(&link, &[download], EVERY_FILE_EXISTS).is_some()
+        };
+
+        assert!(!is_duplicate(
+            link_from(second_page, None),
+            on_first_page(None)
+        ));
+        assert!(!is_duplicate(
+            link_from(second_page, Some(700)),
+            on_first_page(Some(900))
+        ));
+        assert!(is_duplicate(
+            link_from(second_page, Some(900)),
+            on_first_page(Some(900))
+        ));
+        assert!(is_duplicate(
+            link_from(&format!("{first_page}#comments"), None),
+            on_first_page(None)
+        ));
+        // Older records know their page only as the referrer.
+        let referred_from_first_page = DownloadView {
+            page_url: None,
+            referrer: Some(first_page.to_owned()),
+            ..on_first_page(None)
+        };
+        assert!(!is_duplicate(
+            link_from(second_page, None),
+            referred_from_first_page
+        ));
+        // Without a page there is nothing to tell the two apart by.
+        assert!(is_duplicate(link(address), on_first_page(None)));
+    }
+
+    #[test]
     fn a_finished_download_whose_file_is_gone_is_not_a_duplicate() {
         let downloads = [finished(1, "https://cdn.example/a.zip", Some(5))];
         assert_eq!(
@@ -380,6 +444,21 @@ mod tests {
             .arrivals
             .iter()
             .all(|arrival| matches!(arrival, Arrival::New(_))));
+    }
+
+    #[test]
+    fn one_address_from_two_pages_in_one_hand_off_is_kept_twice() {
+        let address = "https://site.example/download";
+        let classified = classify(
+            vec![
+                link_on_page(address, "https://site.example/files/first"),
+                link_on_page(address, "https://site.example/files/second"),
+            ],
+            &[],
+            EVERY_FILE_EXISTS,
+        );
+        assert_eq!(classified.repeats, 0);
+        assert_eq!(classified.arrivals.len(), 2);
     }
 
     #[test]

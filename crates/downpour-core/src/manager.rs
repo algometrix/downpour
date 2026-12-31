@@ -194,6 +194,17 @@ pub struct StreamView {
 }
 
 impl DownloadView {
+    /// The page the download came from: the saved page, else the referrer the
+    /// browser sent (older entries and some captured downloads only have that).
+    pub fn page(&self) -> Option<Url> {
+        self.page_url.clone().or_else(|| {
+            self.referrer
+                .as_deref()
+                .and_then(|referrer| Url::parse(referrer).ok())
+                .filter(|url| matches!(url.scheme(), "http" | "https"))
+        })
+    }
+
     /// Where the file is, once the download finished.
     pub fn finished_file(&self) -> Option<&std::path::Path> {
         crate::record::finished_file(&self.status, self.target.as_deref())

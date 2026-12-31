@@ -17,7 +17,7 @@ use super::widgets::{
     self, button, button_width, dropdown, elided, galley, icon_button, icon_button_at, pill,
     progress_bar, solid_tile_colors, stat_tile_row, ButtonKind, StatTile, TileColors,
 };
-use super::{download_page, format, hotkeys, queue_state_label, theme, Action, Catalog, Filter};
+use super::{format, hotkeys, queue_state_label, theme, Action, Catalog, Filter};
 use crate::app_settings::{ListOrder, SortColumn, SortDirection};
 
 const ROW_HEIGHT: f32 = 64.0;
@@ -1402,7 +1402,7 @@ fn row_menu(
         });
     }
     ui.separator();
-    if let Some(page) = download_page(download) {
+    if let Some(page) = download.page() {
         menu_item(ui, actions, "Open download page", Action::OpenPage(page));
     }
     if download.status != DownloadStatus::Completed && !download.status.is_active() {
