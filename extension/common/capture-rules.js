@@ -981,25 +981,23 @@ const DownpourRules = (() => {
   }
 
   /**
-   * The file whose size the button shows: the best quality's.
-   * Null for a stream, whose playlist does not say, when nothing is known,
-   * and for a file on this computer that the settings leave alone.
+   * The files whose sizes the button and its menu show, one per quality, with
+   * the size when it is already known. The height is null for a single file.
+   * Empty for a stream, whose playlist does not say, and when nothing is
+   * known; files on this computer that the settings leave alone are left out.
+   * @returns {Array<{height: number | null, url: string, size: number | null | undefined}>}
    */
-  function fileToMeasure(offer, pageUrl, settings) {
-    if (!offer || offer.kind === "stream") return null;
-    const file = sourceForQuality(offer, BEST_QUALITY);
-    return isIgnoredLocalVideo(file.url, pageUrl, settings) ? null : file;
+  function filesToMeasure(offer, pageUrl, settings) {
+    if (!offer || offer.kind === "stream") return [];
+    const files = offer.kind === "player-files" ? offer.files : [{ ...offer.source, height: null }];
+    return files
+      .filter((file) => !isIgnoredLocalVideo(file.url, pageUrl, settings))
+      .map(({ height, url, size }) => ({ height, url, size }));
   }
 
-  /**
-   * The video button's text: the height and size of what a click downloads,
-   * each only when known.
-   */
-  function videoButtonLabel(height, sizeBytes) {
-    const parts = [];
-    if (height) parts.push(`${height}p`);
-    if (sizeBytes) parts.push(formatBytes(sizeBytes));
-    return parts.join(" · ");
+  /** "720p · 5.8 MB": a quality and its file's size, each only when known. */
+  function labelWithSize(label, sizeBytes) {
+    return [label, sizeBytes ? formatBytes(sizeBytes) : ""].filter(Boolean).join(" · ");
   }
 
   function formatBytes(bytes) {
@@ -1129,8 +1127,8 @@ const DownpourRules = (() => {
     videoOffer,
     sourceForQuality,
     nominalHeight,
-    fileToMeasure,
-    videoButtonLabel,
+    filesToMeasure,
+    labelWithSize,
     pickVideoSource,
     needsPlaylistRead,
     streamToReread,

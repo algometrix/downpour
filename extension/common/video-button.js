@@ -39,10 +39,10 @@
   //   { kind: "notice", outcome: "done" | "error", message }.
   let status = { kind: "idle" };
   let choices = []; // the stream's qualities, best first
-  let sizeBytes = null; // of the file a click downloads; null when unknown
-  // Only the newest reply may set `choices` or `sizeBytes`.
+  let sizes = new Map(); // bytes by the height of a choice; a single file has the height null
+  // Only the newest reply may set `choices` or `sizes`.
   let latestChoicesRequest = 0;
-  let latestSizeRequest = 0;
+  let latestSizesRequest = 0;
   let menuOpen = false;
   let noticeTimer = null;
   // The latest pointer position, checked once per animation frame.
@@ -190,7 +190,8 @@
           font: 500 12px/1.2 "Segoe UI", system-ui, sans-serif; color: #fff;
         }
         .menu[hidden], .notice[hidden] { display: none; }
-        .menu button { display: flex; width: 100%; padding: 6px 10px; border-radius: 999px; }
+        .menu { width: max-content; }
+        .menu button { display: flex; width: 100%; padding: 6px 10px; border-radius: 999px; white-space: nowrap; }
         .notice { width: max-content; max-width: 240px; padding: 7px 10px; white-space: normal; }
       </style>
       <div class="bar" data-state="idle">
@@ -344,16 +345,18 @@
     return current?.videoHeight > 0 ? current.videoHeight : undefined;
   }
 
-  /** Draws the button from `status`, `choices`, `sizeBytes`, and `menuOpen`. */
+  /** Draws the button from `status`, `choices`, `sizes`, and `menuOpen`. */
   function render() {
     if (!parts) return;
+    const shownHeight = heightToShow();
     const look = status.kind === "notice" ? status.outcome : status.kind;
     parts.bar.dataset.state = look;
     parts.icon.innerHTML = ICONS[look];
     parts.main.title = look === "done" ? "Sent to Downpour" : TITLE;
-    parts.label.textContent = DownpourRules.videoButtonLabel(heightToShow(), sizeBytes);
+    parts.label.textContent = DownpourRules.labelWithSize(shownHeight ? `${shownHeight}p` : "", sizeOf(choices[0]));
     parts.more.hidden = choices.length < 2;
     parts.more.setAttribute("aria-expanded", String(menuOpen));
+    if (menuOpen) drawMenu();
     parts.menu.hidden = !menuOpen;
     const notice = status.kind === "notice" && status.outcome === "error" ? status.message : "";
     parts.notice.textContent = notice;
@@ -364,19 +367,19 @@
   /** Forgets what was offered: it may be that of the video played before. */
   function forgetOffer() {
     choices = [];
-    sizeBytes = null;
+    sizes = new Map();
     menuOpen = false;
   }
 
   /**
    * Asks what the video offers. A stream or file is often found only after
    * the player loads it, so this runs again once the video has loaded and
-   * when the pointer comes back to the button. The size may need a request
-   * to the server, so the qualities do not wait for it.
+   * when the pointer comes back to the button. The sizes may need requests
+   * to the server, so the qualities do not wait for them.
    */
   function refreshOffer() {
     refreshChoices();
-    refreshSize();
+    refreshSizes();
   }
 
   async function refreshChoices() {
@@ -388,27 +391,35 @@
     const reply = await askQualities(video);
     // A player can load another video into the same element meanwhile.
     if (request !== latestChoicesRequest || video !== current || playing.src !== sourceOf(video)) return;
-    if (!Array.isArray(reply?.choices)) return;
+    if (!Array.isArray(reply?.choices)) {
+      // `askQualities` logged a request that failed; this is an error reply.
+      if (reply) console.warn("Downpour: could not get the video's qualities", reply.message);
+      return;
+    }
     choices = reply.choices;
     if (choices.length < 2) menuOpen = false;
     render();
   }
 
-  async function refreshSize() {
+  async function refreshSizes() {
     const video = current;
     if (!video) return;
-    latestSizeRequest += 1;
-    const request = latestSizeRequest;
+    latestSizesRequest += 1;
+    const request = latestSizesRequest;
     const playing = playingIn(video);
     let reply;
     try {
-      reply = await browser.runtime.sendMessage({ type: "video-size", ...playing });
+      reply = await browser.runtime.sendMessage({ type: "video-sizes", ...playing });
     } catch (error) {
-      console.warn("Downpour: could not get the video's size", error);
+      console.warn("Downpour: could not get the video's sizes", error);
       return;
     }
-    if (request !== latestSizeRequest || video !== current || playing.src !== sourceOf(video)) return;
-    sizeBytes = reply?.sizeBytes ?? null;
+    if (request !== latestSizesRequest || video !== current || playing.src !== sourceOf(video)) return;
+    if (!Array.isArray(reply?.sizes)) {
+      console.warn("Downpour: could not get the video's sizes", reply?.message);
+      return;
+    }
+    sizes = new Map(reply.sizes.map((file) => [file.height, file.sizeBytes]));
     render();
   }
 
@@ -423,14 +434,18 @@
     }
   }
 
-  function openMenu() {
-    if (!parts || choices.length < 2) return;
+  /** The size of a choice's file, or null when unknown. */
+  function sizeOf(choice) {
+    return sizes.get(choice?.height ?? null) ?? null;
+  }
+
+  function drawMenu() {
     parts.menu.replaceChildren(
       ...choices.map((choice) => {
         const item = document.createElement("button");
         item.type = "button";
         item.setAttribute("role", "menuitem");
-        item.textContent = choice.label;
+        item.textContent = DownpourRules.labelWithSize(choice.label, sizeOf(choice));
         item.addEventListener("click", (event) => {
           stop(event);
           closeMenu();
@@ -439,6 +454,10 @@
         return item;
       }),
     );
+  }
+
+  function openMenu() {
+    if (!parts || choices.length < 2) return;
     menuOpen = true;
     clearTimeout(hideTimer);
     render();

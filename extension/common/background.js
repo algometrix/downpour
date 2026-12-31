@@ -950,19 +950,19 @@ function requestVideoSizeOnce(url, credentials) {
   return size;
 }
 
-/** The size of the file the on-video button downloads (see DownpourRules.fileToMeasure). */
-async function videoSize(message, sender) {
-  const unknown = { type: "video-size", sizeBytes: null };
+/** The sizes of the files the on-video button and its menu offer (see DownpourRules.filesToMeasure). */
+async function videoSizes(message, sender) {
   const settings = await loadSettings();
   if (DownpourRules.isIgnoredLocalVideo(message.src, sender.url, settings)) {
-    return unknown;
+    return { type: "video-sizes", sizes: [] };
   }
   const offer = await videoOfferFor(await videoSourceFor(message, sender), message, sender);
-  const file = DownpourRules.fileToMeasure(offer, sender.url, settings);
-  if (!file) {
-    return unknown;
-  }
-  return { type: "video-size", sizeBytes: file.size ?? (await requestVideoSizeOnce(file.url, credentialsFor(sender.tab))) };
+  const files = DownpourRules.filesToMeasure(offer, sender.url, settings);
+  const credentials = credentialsFor(sender.tab);
+  const sizes = await Promise.all(
+    files.map(async ({ height, url, size }) => ({ height, sizeBytes: size ?? (await requestVideoSizeOnce(url, credentials)) })),
+  );
+  return { type: "video-sizes", sizes };
 }
 
 /** A stream is named by `title`, a video file by `videoTitle`; the page's title fills in. */
@@ -1057,7 +1057,7 @@ const POPUP_REQUESTS = Object.freeze({
 const CONTENT_SCRIPT_REQUESTS = Object.freeze({
   "download-video": downloadVideo,
   "video-qualities": videoQualities,
-  "video-size": videoSize,
+  "video-sizes": videoSizes,
 });
 
 /**

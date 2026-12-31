@@ -61,11 +61,11 @@ test("media detection", () => {
   assert.equal(rules.mediaFromResponse(headers({ "Content-Type": "audio/mpeg" }), 404), null);
 });
 
-test("the video button shows the height and size it knows", () => {
-  assert.equal(rules.videoButtonLabel(1080, 5 * 1024 * 1024), "1080p · 5.0 MB");
-  assert.equal(rules.videoButtonLabel(720, null), "720p");
-  assert.equal(rules.videoButtonLabel(undefined, 1536), "1.5 KB");
-  assert.equal(rules.videoButtonLabel(undefined, null), "");
+test("a quality is shown with its file's size when known", () => {
+  assert.equal(rules.labelWithSize("1080p", 5 * 1024 * 1024), "1080p · 5.0 MB");
+  assert.equal(rules.labelWithSize("720p", null), "720p");
+  assert.equal(rules.labelWithSize("", 1536), "1.5 KB");
+  assert.equal(rules.labelWithSize("", null), "");
 });
 
 test("file names and sizes", () => {
@@ -212,22 +212,26 @@ test("a taller file is offered while a shorter one plays, though no label has a 
   assert.equal(rules.videoOffer(null, unranked), null, "nothing to rank");
 });
 
-test("the size shown is the best file's, and local files are left alone", () => {
+test("every quality's file is measured, and local files are left alone", () => {
   const page = "https://site.example/watch";
   const settings = { captureLocalVideos: false };
-  const file = { kind: "file", url: "https://media.example/only.mp4" };
+  const measured = (source, files) => rules.filesToMeasure(rules.videoOffer(source, files), page, settings);
+  const file = { kind: "file", url: "https://media.example/only.mp4", size: 700000 };
   const stream = { kind: "stream", url: "https://cdn.example/master.m3u8", heights: [720] };
-  assert.equal(rules.fileToMeasure(null, page, settings), null);
-  assert.equal(rules.fileToMeasure(rules.videoOffer(stream, []), page, settings), null);
-  assert.equal(rules.fileToMeasure(rules.videoOffer(file, []), page, settings).url, file.url);
-  assert.equal(rules.fileToMeasure(rules.videoOffer(null, playerFiles), page, settings).url, playerFiles[0].url);
+  assert.deepEqual(measured(null, []), []);
+  assert.deepEqual(measured(stream, []), []);
+  assert.deepEqual(measured(file, []), [{ height: null, url: file.url, size: 700000 }]);
+
+  const playing = { kind: "file", url: `${playerFiles[2].url}?v=1`, size: 1000000 };
+  assert.deepEqual(measured(playing, playerFiles).map(({ height, size }) => [height, size]), [
+    [1080, undefined],
+    [720, undefined],
+    [360, 1000000],
+  ], "the playing file's size is already known");
+
   const local = rules.videoOffer(null, [{ height: 720, url: "http://127.0.0.1/a.mp4" }]);
-  assert.equal(rules.fileToMeasure(local, page, settings), null);
-  assert.equal(rules.fileToMeasure(local, page, { captureLocalVideos: true }).url, "http://127.0.0.1/a.mp4");
-  const playingBest = { kind: "file", url: `${playerFiles[0].url}?v=1`, size: 5000000 };
-  assert.equal(rules.fileToMeasure(rules.videoOffer(playingBest, playerFiles), page, settings).size, 5000000, "already known");
-  const playingWorst = { kind: "file", url: `${playerFiles[2].url}?v=1`, size: 1000000 };
-  assert.equal(rules.fileToMeasure(rules.videoOffer(playingWorst, playerFiles), page, settings).size, undefined, "not the best file's");
+  assert.deepEqual(rules.filesToMeasure(local, page, settings), []);
+  assert.equal(rules.filesToMeasure(local, page, { captureLocalVideos: true }).length, 1);
 });
 
 test("a video's quality is named after its 16:9 height", () => {
