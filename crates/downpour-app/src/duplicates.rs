@@ -4,8 +4,9 @@
 //! file from one address and decide by the page the visitor came from, so an
 //! address met on another page counts only when the sizes agree as well. When
 //! either page is unknown, the address alone decides. A video stream's address
-//! usually carries a token that changes with every visit, so a stream counts
-//! as the same when it was found on the same page.
+//! often carries a token in its query that changes with every visit, so a
+//! stream found on the same page counts as the same when its path is the same.
+//! The page alone is not enough: one page can play many videos.
 
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
@@ -117,11 +118,19 @@ impl Identity {
     }
 
     fn same_download(&self, other: &Identity) -> bool {
-        let same_page = self.page.is_some() && self.page == other.page;
-        if self.is_stream && other.is_stream && same_page {
+        if self.is_same_stream_with_new_token(other) {
             return true;
         }
         self.address == other.address && (!self.is_on_another_page(other) || self.same_size(other))
+    }
+
+    /// The host is not compared: a site may serve each visit from another one.
+    fn is_same_stream_with_new_token(&self, other: &Identity) -> bool {
+        let same_page = self.page.is_some() && self.page == other.page;
+        self.is_stream
+            && other.is_stream
+            && same_page
+            && self.address.path() == other.address.path()
     }
 
     /// An unknown page is no evidence of another one.
@@ -396,6 +405,25 @@ mod tests {
         // A file from the same page is not the same file.
         let file = link_on_page("https://cdn.example/other.zip", page);
         assert_eq!(duplicate_of(&file, &downloads, EVERY_FILE_EXISTS), None);
+    }
+
+    #[test]
+    fn two_videos_on_one_page_are_not_duplicates() {
+        let page = "https://site.example/watch";
+        let first = "https://cdn.example/v/first.m3u8";
+        let second = "https://cdn.example/v/second.m3u8";
+        let downloads = [stream_on_page(1, first, page)];
+        assert_eq!(
+            duplicate_of(&link_on_page(second, page), &downloads, EVERY_FILE_EXISTS),
+            None
+        );
+        let classified = classify(
+            vec![link_on_page(first, page), link_on_page(second, page)],
+            &[],
+            EVERY_FILE_EXISTS,
+        );
+        assert_eq!(classified.repeats, 0);
+        assert_eq!(classified.arrivals.len(), 2);
     }
 
     #[test]
