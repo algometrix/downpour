@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Downpour",
   "short_name": "Downpour",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Hands browser downloads, links, and media to the Downpour desktop download manager.",
   "icons": {
     "16": "icons/icon-16.png",

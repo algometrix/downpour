@@ -4,6 +4,18 @@ All notable changes to Downpour are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-31
+
+### Added
+
+- The quality menu of the Download button on videos shows the size of every
+  file it lists, not only the best one's.
+
+### Fixed
+
+- A second, different video stream from the same page is no longer reported as
+  already downloaded, or dropped when both are sent at once.
+
 ## [1.3.0] - 2026-12-31
 
 ### Added
@@ -101,6 +113,7 @@ a Firefox add-on.
 - A command line tool, `downpour-cli`.
 - 10 color themes, with the Downpour theme as the default.
 
+[1.3.1]: https://github.com/algometrix/downpour/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/algometrix/downpour/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/algometrix/downpour/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/algometrix/downpour/compare/v1.0.0...v1.1.0
